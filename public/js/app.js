@@ -3841,7 +3841,7 @@ document.addEventListener('DOMContentLoaded', () => {
           const statusClass = r.status.toLowerCase();
 
           tr.innerHTML = `
-            <td><strong>รอบเดือน ${r.report_month_year}</strong></td>
+            <td><strong>${formatThaiMonthYear(r.report_month_year)}</strong><div class="text-muted" style="font-size:0.75rem;">${r.report_month_year}</div></td>
             <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${r.summary || '-'}</td>
             <td><span class="badge ${statusClass}">${r.status}</span></td>
             <td>${formatDate(r.submitted_at)}</td>
@@ -3878,7 +3878,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Bind edit button
         document.querySelectorAll('.edit-report-btn').forEach(btn => {
           btn.addEventListener('click', () => {
-            openEditReportModal(btn.getAttribute('data-month'));
+            openEditReportModal(btn.getAttribute('data-id'), btn.getAttribute('data-month'));
           });
         });
         // Bind full-page view
@@ -3895,11 +3895,124 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Helper to auto-populate report form when month changes
-  async function populateReportFormForMonth(monthVal) {
-    if (!state.activeProjectReports) return;
-    const existing = state.activeProjectReports.find(r => r.report_month_year === monthVal);
-    
+  // Helpers for Thai Month / BE Year report cycle selectors
+  function normalizeClientMonthYear(val) {
+    if (!val) return '';
+    const raw = String(val).trim();
+    const match = raw.match(/^(\d{4})[-/](\d{1,2})/);
+    if (!match) return raw;
+    let yr = parseInt(match[1], 10);
+    const mo = parseInt(match[2], 10);
+    if (isNaN(yr) || isNaN(mo) || mo < 1 || mo > 12) return raw;
+    while (yr >= 2400) yr -= 543;
+    return `${yr}-${String(mo).padStart(2, '0')}`;
+  }
+
+  function populateReportYearOptions(selectedYearAD) {
+    const yearSelect = document.getElementById('rep-year-select');
+    if (!yearSelect) return;
+    const currentYear = new Date().getFullYear();
+    const targetYear = parseInt(selectedYearAD, 10) || currentYear;
+    const minYear = Math.min(currentYear - 3, targetYear);
+    const maxYear = Math.max(currentYear + 2, targetYear);
+    yearSelect.innerHTML = '';
+    for (let y = maxYear; y >= minYear; y--) {
+      const opt = document.createElement('option');
+      opt.value = String(y);
+      opt.textContent = `พ.ศ. ${y + 543} (${y})`;
+      yearSelect.appendChild(opt);
+    }
+    yearSelect.value = String(targetYear);
+  }
+
+  function setReportMonthYearSelectors(monthYearStr) {
+    const norm = normalizeClientMonthYear(monthYearStr);
+    const monthSelect = document.getElementById('rep-month-select');
+    const yearSelect = document.getElementById('rep-year-select');
+    const hiddenInput = document.getElementById('rep-month-input');
+    if (norm && /^\d{4}-\d{2}$/.test(norm)) {
+      const [y, m] = norm.split('-');
+      populateReportYearOptions(parseInt(y, 10));
+      if (monthSelect) monthSelect.value = m;
+      if (yearSelect) yearSelect.value = y;
+      if (hiddenInput) hiddenInput.value = norm;
+      return norm;
+    }
+    return hiddenInput ? hiddenInput.value : '';
+  }
+
+  function getSelectedReportMonthYear() {
+    const monthSelect = document.getElementById('rep-month-select');
+    const yearSelect = document.getElementById('rep-year-select');
+    const hiddenInput = document.getElementById('rep-month-input');
+    if (monthSelect && yearSelect && monthSelect.value && yearSelect.value) {
+      const val = `${yearSelect.value}-${monthSelect.value}`;
+      if (hiddenInput) hiddenInput.value = val;
+      return val;
+    }
+    return normalizeClientMonthYear(hiddenInput ? hiddenInput.value : '');
+  }
+
+  // Track edit context: 'create' or 'edit'
+  let _reportFormMode = 'create'; // 'create' | 'edit'
+  let _editingReportId = null;
+  let _editingOriginalMonth = '';
+
+  function updateReportCycleBanner(monthVal) {
+    const banner = document.getElementById('rep-selected-cycle-banner');
+    const modalTitle = document.getElementById('lbl-create-monthly-report');
+    const submitBtn = elements.formCreateMonthlyReport.querySelector('[type="submit"]');
+    if (!banner) return;
+
+    const norm = normalizeClientMonthYear(monthVal);
+    const thaiLabel = formatThaiMonthYear(norm);
+    const reports = state.activeProjectReports || [];
+
+    if (_reportFormMode === 'edit' && _editingReportId) {
+      const conflict = reports.find(
+        r => String(r.id) !== String(_editingReportId) && normalizeClientMonthYear(r.report_month_year) === norm
+      );
+      if (conflict) {
+        banner.style.background = 'rgba(220, 38, 38, 0.1)';
+        banner.style.borderColor = 'rgba(220, 38, 38, 0.4)';
+        banner.style.color = '#dc2626';
+        banner.textContent = `⚠️ มีรายงานประจำเดือน ${thaiLabel} ในโครงการนี้อยู่แล้ว กรุณาเลือกรอบเดือนอื่น หรือปิดหน้าต่างแล้วแก้ไขรายงานของเดือนนั้นโดยตรง`;
+        if (submitBtn) submitBtn.disabled = true;
+      } else if (norm !== _editingOriginalMonth) {
+        banner.style.background = 'rgba(217, 119, 6, 0.12)';
+        banner.style.borderColor = 'rgba(217, 119, 6, 0.4)';
+        banner.style.color = '#b45309';
+        banner.textContent = `🔄 กำลังเปลี่ยนรอบรายงาน: ${formatThaiMonthYear(_editingOriginalMonth)} → ${thaiLabel}`;
+        if (modalTitle) modalTitle.textContent = `✏️ แก้ไขรายงานประจำเดือน ${thaiLabel}`;
+        if (submitBtn) submitBtn.disabled = false;
+      } else {
+        banner.style.background = 'rgba(37, 99, 235, 0.1)';
+        banner.style.borderColor = 'rgba(37, 99, 235, 0.3)';
+        banner.style.color = 'var(--primary)';
+        banner.textContent = `✏️ กำลังแก้ไขรายงานประจำเดือน: ${thaiLabel} (สามารถเปลี่ยนเดือน/ปีด้านบนได้หากลงผิดเดือน)`;
+        if (modalTitle) modalTitle.textContent = `✏️ แก้ไขรายงานประจำเดือน ${thaiLabel}`;
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    } else {
+      if (submitBtn) submitBtn.disabled = false;
+      const existing = reports.find(r => normalizeClientMonthYear(r.report_month_year) === norm);
+      if (existing) {
+        banner.style.background = 'rgba(217, 119, 6, 0.12)';
+        banner.style.borderColor = 'rgba(217, 119, 6, 0.4)';
+        banner.style.color = '#b45309';
+        banner.textContent = `ℹ️ กำลังกรอกรายงานประจำเดือน: ${thaiLabel} (พบข้อมูลเดิมในเดือนนี้ ระบบดึงมาให้แก้ไขแล้ว)`;
+      } else {
+        banner.style.background = 'rgba(37, 99, 235, 0.1)';
+        banner.style.borderColor = 'rgba(37, 99, 235, 0.3)';
+        banner.style.color = 'var(--primary)';
+        banner.textContent = `📝 กำลังกรอกรายงานประจำเดือน: ${thaiLabel} (รายงานใหม่)`;
+      }
+      if (modalTitle) modalTitle.textContent = `จัดทำรายงานประจำเดือน ${thaiLabel}`;
+    }
+  }
+
+  // Helper to apply report record values into the form inputs
+  function applyReportRecordToForm(existing) {
     const summaryInput = document.getElementById('rep-summary-input');
     const plannedInput = document.getElementById('rep-activities-planned-input');
     const unplannedInput = document.getElementById('rep-activities-unplanned-input');
@@ -3935,7 +4048,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (reporterInput) reporterInput.value = existing.reporter_name || '';
       if (statusInput) statusInput.value = existing.status || 'Draft';
     } else {
-      // Clear inputs to blank for new report
       if (summaryInput) summaryInput.value = '';
       if (plannedInput) plannedInput.value = '';
       if (unplannedInput) unplannedInput.value = '';
@@ -3946,34 +4058,51 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Bind change event to rep-month-input
-  const repMonthInput = document.getElementById('rep-month-input');
-  if (repMonthInput) {
-    repMonthInput.addEventListener('change', (e) => {
-      populateReportFormForMonth(e.target.value);
-    });
+  // Helper to auto-populate report form when month changes (in create mode)
+  async function populateReportFormForMonth(monthVal) {
+    if (!state.activeProjectReports) return;
+    const norm = normalizeClientMonthYear(monthVal);
+    const existing = state.activeProjectReports.find(r => normalizeClientMonthYear(r.report_month_year) === norm);
+    applyReportRecordToForm(existing || null);
+    updateReportCycleBanner(norm);
   }
 
-  // Track edit context: 'create' or 'edit'
-  let _reportFormMode = 'create'; // 'create' | 'edit'
+  // Bind change events to Thai month & BE year selectors
+  function handleReportCycleSelectorChange() {
+    const val = getSelectedReportMonthYear();
+    if (_reportFormMode === 'edit') {
+      // Keep the user's edited report contents intact when changing the month/year to fix a wrong-month report
+      updateReportCycleBanner(val);
+    } else {
+      populateReportFormForMonth(val);
+    }
+  }
 
-  // Open modal in EDIT mode for a specific month's report
-  async function openEditReportModal(monthVal) {
+  document.getElementById('rep-month-select')?.addEventListener('change', handleReportCycleSelectorChange);
+  document.getElementById('rep-year-select')?.addEventListener('change', handleReportCycleSelectorChange);
+
+  // Open modal in EDIT mode for a specific report (allows changing month/year safely)
+  async function openEditReportModal(reportId, monthVal) {
     _reportFormMode = 'edit';
     elements.formCreateMonthlyReport.reset();
 
-    // Update modal title
-    const modalTitle = document.getElementById('lbl-create-monthly-report');
-    if (modalTitle) modalTitle.textContent = `✏️ แก้ไขรายงานประจำเดือน ${monthVal}`;
+    const reports = state.activeProjectReports || [];
+    const existing = reports.find(r => String(r.id) === String(reportId))
+      || reports.find(r => normalizeClientMonthYear(r.report_month_year) === normalizeClientMonthYear(monthVal));
 
-    // Lock the month field
-    const repMonthInputEl = document.getElementById('rep-month-input');
-    if (repMonthInputEl) {
-      repMonthInputEl.value = monthVal;
-      repMonthInputEl.readOnly = true;
-      repMonthInputEl.style.background = '#f1f5f9';
-      repMonthInputEl.style.cursor = 'not-allowed';
-    }
+    _editingReportId = existing ? String(existing.id) : (reportId ? String(reportId) : null);
+    const normalizedMonth = normalizeClientMonthYear(existing ? existing.report_month_year : monthVal);
+    _editingOriginalMonth = normalizedMonth;
+
+    const editIdInput = document.getElementById('rep-edit-id');
+    if (editIdInput) editIdInput.value = _editingReportId || '';
+
+    // Allow changing month/year in edit mode (fixes reports submitted for the wrong month)
+    const monthSelect = document.getElementById('rep-month-select');
+    const yearSelect = document.getElementById('rep-year-select');
+    if (monthSelect) monthSelect.disabled = false;
+    if (yearSelect) yearSelect.disabled = false;
+    setReportMonthYearSelectors(normalizedMonth);
 
     // Load reporter options
     const reporterSelect = document.getElementById('rep-reporter-input');
@@ -3992,12 +4121,16 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    // Populate form with existing data
-    await populateReportFormForMonth(monthVal);
+    // Populate form with the exact report being edited
+    applyReportRecordToForm(existing || null);
+    updateReportCycleBanner(normalizedMonth);
 
     // Update submit button label
     const submitBtn = elements.formCreateMonthlyReport.querySelector('[type="submit"]');
-    if (submitBtn) submitBtn.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> บันทึกการแก้ไข';
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> บันทึกการแก้ไข';
+    }
 
     elements.modalCreateMonthlyReport.showModal();
   }
@@ -4005,25 +4138,27 @@ document.addEventListener('DOMContentLoaded', () => {
   // Create monthly report trigger
   elements.createMonthlyReportBtn.addEventListener('click', async () => {
     _reportFormMode = 'create';
+    _editingReportId = null;
+    _editingOriginalMonth = '';
     elements.formCreateMonthlyReport.reset();
 
-    // Reset modal title
-    const modalTitle = document.getElementById('lbl-create-monthly-report');
-    if (modalTitle) modalTitle.textContent = 'จัดทำรายงานความคืบหน้าโครงการประจำเดือน';
+    const editIdInput = document.getElementById('rep-edit-id');
+    if (editIdInput) editIdInput.value = '';
 
-    // Unlock month field
-    const repMonthInputEl = document.getElementById('rep-month-input');
-    if (repMonthInputEl) {
-      repMonthInputEl.readOnly = false;
-      repMonthInputEl.style.background = '';
-      repMonthInputEl.style.cursor = '';
-    }
+    // Enable month/year selectors
+    const monthSelect = document.getElementById('rep-month-select');
+    const yearSelect = document.getElementById('rep-year-select');
+    if (monthSelect) monthSelect.disabled = false;
+    if (yearSelect) yearSelect.disabled = false;
 
     // Reset submit button
     const submitBtn = elements.formCreateMonthlyReport.querySelector('[type="submit"]');
-    if (submitBtn) submitBtn.innerHTML = 'บันทึก / ส่งรายงาน';
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = 'บันทึก / ส่งรายงาน';
+    }
 
-    // Default select current previous month
+    // Default select previous month (matching server's reporting cycle)
     const now = new Date();
     let y = now.getFullYear();
     let m = now.getMonth(); // previous month (0-indexed)
@@ -4032,8 +4167,7 @@ document.addEventListener('DOMContentLoaded', () => {
       y -= 1;
     }
     const val = `${y}-${String(m).padStart(2, '0')}`;
-    const repMonthInput = document.getElementById('rep-month-input');
-    if (repMonthInput) repMonthInput.value = val;
+    setReportMonthYearSelectors(val);
 
     // Load reporter options dynamically from project members
     const reporterSelect = document.getElementById('rep-reporter-input');
@@ -4063,7 +4197,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const pid = state.activeProjectId;
     const formData = new FormData();
 
-    const month = document.getElementById('rep-month-input')?.value || '';
+    const editId = document.getElementById('rep-edit-id')?.value || '';
+    const month = getSelectedReportMonthYear();
     const summary = document.getElementById('rep-summary-input')?.value || '';
     const activitiesPlanned = document.getElementById('rep-activities-planned-input')?.value || '';
     const activitiesUnplanned = document.getElementById('rep-activities-unplanned-input')?.value || '';
@@ -4073,6 +4208,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const status = document.getElementById('rep-status-input')?.value || 'Draft';
     const fileInput = document.getElementById('rep-file-input');
 
+    if (!month || !/^\d{4}-\d{2}$/.test(month)) {
+      alert('กรุณาเลือกรอบรายงานประจำเดือนและปี พ.ศ. ให้ครบถ้วน');
+      return;
+    }
+
+    if (editId) {
+      formData.append('report_id', editId);
+    }
     formData.append('report_month_year', month);
     formData.append('summary', summary);
     formData.append('activities_planned', activitiesPlanned);
@@ -4087,9 +4230,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     try {
+      const movedMonth = editId && _editingOriginalMonth && month !== _editingOriginalMonth;
       await API.reports.add(pid, formData);
       elements.modalCreateMonthlyReport.close();
-      loadReportsTab(pid);
+      await loadReportsTab(pid);
+      if (movedMonth) {
+        alert(`เปลี่ยนรอบรายงานจาก ${formatThaiMonthYear(_editingOriginalMonth)} เป็น ${formatThaiMonthYear(month)} และบันทึกเรียบร้อยแล้ว`);
+      }
     } catch (err) {
       alert(err.message);
     }

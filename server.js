@@ -1488,11 +1488,12 @@ app.get('/api/projects/:id/reports', requireLogin, async (req, res) => {
   }
 });
 
-// Submit/Create report
+// Submit/Create or Edit report
 app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Project Submitter']), upload.single('report_file'), async (req, res) => {
   const projectId = req.params.id;
   const { id: userId, role, username } = req.session.user;
   const { 
+    report_id,
     report_month_year, 
     summary, 
     issues_and_solutions, 
@@ -1520,11 +1521,36 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
       ? `${issues_obstacles}${solutions ? '\n\nแนวทางแก้ไข:\n' + solutions : ''}` 
       : (issues_and_solutions || '');
 
-    // Check if report already exists (since project_id + month is unique)
-    const existing = await dbGet(
-      'SELECT id, status FROM monthly_reports WHERE project_id = ? AND TRIM(report_month_year) = ?',
-      [projectId, normalizedMonthYear]
-    );
+    // If report_id is provided (explicit edit mode), edit that exact row and allow changing its report_month_year
+    let existing = null;
+    if (report_id) {
+      existing = await dbGet(
+        'SELECT id, status, report_month_year FROM monthly_reports WHERE id = ? AND project_id = ?',
+        [report_id, projectId]
+      );
+      if (!existing) {
+        return res.status(404).json({ error: 'ไม่พบรายงานที่ต้องการแก้ไข' });
+      }
+      const oldMonthNormalized = normalizeReportMonthYear(existing.report_month_year);
+      if (normalizedMonthYear !== oldMonthNormalized) {
+        const conflictRows = await dbAll(
+          'SELECT id, report_month_year FROM monthly_reports WHERE project_id = ? AND id != ?',
+          [projectId, existing.id]
+        );
+        const conflict = conflictRows.find(r => normalizeReportMonthYear(r.report_month_year) === normalizedMonthYear);
+        if (conflict) {
+          return res.status(409).json({
+            error: `มีรายงานประจำรอบเดือน ${normalizedMonthYear} ในโครงการนี้อยู่แล้ว กรุณาเลือกรอบเดือนอื่น หรือแก้ไขรายงานของเดือนนั้นโดยตรง`
+          });
+        }
+      }
+    } else {
+      // Check if report already exists (since project_id + month is unique)
+      existing = await dbGet(
+        'SELECT id, status, report_month_year FROM monthly_reports WHERE project_id = ? AND TRIM(report_month_year) = ?',
+        [projectId, normalizedMonthYear]
+      );
+    }
     
     const validStatuses = ['Draft', 'Submitted', 'Approved'];
     let targetStatus = validStatuses.includes(status) ? status : (existing ? existing.status : 'Draft');
@@ -1576,7 +1602,7 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
         notifyReportSubmission(projectId, normalizedMonthYear, reporter_name || username);
       }
       
-      res.json({ message: 'Monthly report updated successfully' });
+      res.json({ message: 'Monthly report updated successfully', id: existing.id, report_month_year: normalizedMonthYear });
     } else {
       // Insert
       await dbRun(
