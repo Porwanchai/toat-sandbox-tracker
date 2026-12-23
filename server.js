@@ -1225,17 +1225,25 @@ app.put('/api/projects/:id/stakeholders/:stakeholderId', requireLogin, requireRo
 // BUDGET ENDPOINTS
 // ----------------------------------------------------
 
-// List Budgets (including roll-up calculation)
+// List Budgets (including roll-up calculation; supports ?light=1 to omit large Base64 file payloads)
 app.get('/api/projects/:id/budgets', requireLogin, async (req, res) => {
   const projectId = req.params.id;
   const { id: userId, role } = req.session.user;
+  const isLight = req.query.light === '1';
   try {
     const hasAccess = await checkProjectAccess(userId, role, projectId);
     if (!hasAccess) return res.status(403).json({ error: 'Access denied' });
 
-    // Select budget list, calculating remaining_amount inline
+    const selectCols = isLight
+      ? `id, project_id, item_name, detail, budget_type, budget_type_other, owner_unit,
+         allocated_amount, spent_amount, (allocated_amount - spent_amount) as remaining_amount,
+         payment_type, remarks,
+         CASE WHEN approval_document IS NOT NULL AND approval_document != '' THEN 1 ELSE 0 END as has_approval_document,
+         CASE WHEN payment_evidence IS NOT NULL AND payment_evidence != '' THEN 1 ELSE 0 END as has_payment_evidence`
+      : `*, (allocated_amount - spent_amount) as remaining_amount`;
+
     const items = await dbAll(
-      `SELECT *, (allocated_amount - spent_amount) as remaining_amount 
+      `SELECT ${selectCols}
        FROM budgets 
        WHERE project_id = ?
        ORDER BY id ASC`,
@@ -1254,6 +1262,38 @@ app.get('/api/projects/:id/budgets', requireLogin, async (req, res) => {
     );
 
     res.json({ items, rollups });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Serve/view an individual budget attachment (approval_document or payment_evidence)
+app.get('/api/projects/:id/budgets/:budgetId/file/:docType', requireLogin, async (req, res) => {
+  const { id: projectId, budgetId, docType } = req.params;
+  const { id: userId, role } = req.session.user;
+  if (!['approval_document', 'payment_evidence'].includes(docType)) {
+    return res.status(400).json({ error: 'Invalid document type' });
+  }
+  try {
+    const hasAccess = await checkProjectAccess(userId, role, projectId);
+    if (!hasAccess) return res.status(403).json({ error: 'Access denied' });
+
+    const row = await dbGet(
+      `SELECT ${docType} as file_data FROM budgets WHERE id = ? AND project_id = ?`,
+      [budgetId, projectId]
+    );
+    if (!row || !row.file_data) return res.status(404).send('ไม่พบไฟล์แนบ');
+
+    const dataUrl = String(row.file_data);
+    if (dataUrl.startsWith('data:')) {
+      const commaIdx = dataUrl.indexOf(',');
+      const meta = dataUrl.slice(5, commaIdx);
+      const mime = meta.split(';')[0] || 'application/octet-stream';
+      const buf = Buffer.from(dataUrl.slice(commaIdx + 1), 'base64');
+      res.setHeader('Content-Type', mime);
+      return res.send(buf);
+    }
+    return res.redirect(dataUrl);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

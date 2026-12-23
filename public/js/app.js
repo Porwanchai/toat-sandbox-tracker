@@ -2738,9 +2738,9 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('bud-invoice-input').value = '';
     document.getElementById('bud-approval-doc-input').value = '';
 
-    // Show existing file info
-    const invUrl = b.payment_evidence || '';
-    const approvalUrl = b.approval_document || '';
+    // Show existing file info (supports both full data URL and light-mode file endpoint)
+    const invUrl = b.payment_evidence || (b.has_payment_evidence ? `/api/projects/${pid}/budgets/${b.id}/file/payment_evidence` : '');
+    const approvalUrl = b.approval_document || (b.has_approval_document ? `/api/projects/${pid}/budgets/${b.id}/file/approval_document` : '');
     document.getElementById('bud-invoice-display').innerHTML = invUrl
       ? `<a href="${invUrl}" target="_blank" style="color:var(--primary)">📎 ดูไฟล์หลักฐานเดิม</a> (อัปโหลดใหม่เพื่อแทนที่)`
       : '';
@@ -2781,7 +2781,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     tbody.innerHTML = '<tr><td colspan="5" class="text-center" style="padding:0.75rem; color:var(--text-muted);">กำลังโหลด...</td></tr>';
     try {
-      const budgetData = await API.budgets.list(pid);
+      const budgetData = await API.budgets.list(pid, true);
       const items = budgetData.items || [];
       const rollups = budgetData.rollups || { total_allocated: 0, total_spent: 0, total_remaining: 0 };
 
@@ -3183,7 +3183,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function loadBudgetTab(pid) {
     try {
       const canEdit = state.canEditActiveProject;
-      const budgetData = await API.budgets.list(pid);
+      const budgetData = await API.budgets.list(pid, true);
       const items = budgetData.items || [];
       
       // Rollups
@@ -3228,6 +3228,8 @@ document.addEventListener('DOMContentLoaded', () => {
           };
           const typeColor = budgetTypeColors[b.budget_type] || '#64748b';
           const typeLabel = (b.budget_type === 'อื่นๆ' && b.budget_type_other) ? `อื่นๆ: ${b.budget_type_other}` : (b.budget_type || '-');
+          const approvalHref = b.approval_document || (b.has_approval_document ? `/api/projects/${pid}/budgets/${b.id}/file/approval_document` : '');
+          const evidenceHref = b.payment_evidence || (b.has_payment_evidence ? `/api/projects/${pid}/budgets/${b.id}/file/payment_evidence` : '');
 
           tr.innerHTML = `
             <td>
@@ -3241,14 +3243,14 @@ document.addEventListener('DOMContentLoaded', () => {
             <td style="text-align:right;" class="${remainingClass}">${formatTHB(remaining)}</td>
             <td style="text-align:center;" class="${pctClass}"><strong>${remainingPct}%</strong></td>
             <td style="text-align:center;">
-              ${b.approval_document 
-                ? `<a href="${b.approval_document}" target="_blank" class="btn btn-secondary btn-xs"><i class="fa-solid fa-file-signature"></i> ดู</a>` 
+              ${approvalHref 
+                ? `<a href="${approvalHref}" target="_blank" class="btn btn-secondary btn-xs"><i class="fa-solid fa-file-signature"></i> ดู</a>` 
                 : '<span style="font-size:0.72rem; color:var(--text-muted);">ไม่มี</span>'}
             </td>
             <td style="text-align:center; font-size:0.8rem;">${b.payment_type || '-'}</td>
             <td style="text-align:center;">
-              ${b.payment_evidence 
-                ? `<a href="${b.payment_evidence}" target="_blank" class="btn btn-secondary btn-xs"><i class="fa-solid fa-receipt"></i> ดู</a>` 
+              ${evidenceHref 
+                ? `<a href="${evidenceHref}" target="_blank" class="btn btn-secondary btn-xs"><i class="fa-solid fa-receipt"></i> ดู</a>` 
                 : '<span style="font-size:0.72rem; color:var(--text-muted);">ไม่มี</span>'}
             </td>
             <td style="font-size:0.78rem; color:var(--text-secondary); max-width:130px; word-break:break-word;">${b.remarks || '-'}</td>

@@ -192,10 +192,12 @@ const API = {
 
   // Budgets (uses FormData for file upload)
   budgets: {
-    async list(projectId) {
-      const res = await fetch(`/api/projects/${projectId}/budgets`);
-      if (!res.ok) throw new Error('Failed to load budget list');
-      return res.json();
+    async list(projectId, light = false) {
+      const qs = light ? '?light=1' : '';
+      const res = await fetch(`/api/projects/${projectId}/budgets${qs}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to load budget list (${res.status})`);
+      return data;
     },
     async add(projectId, formData) {
       const res = await fetch(`/api/projects/${projectId}/budgets`, {
