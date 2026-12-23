@@ -103,81 +103,132 @@ async function sendEmailNotification(to, subject, text, html) {
   }
 }
 
-// Helper: Get all Admin emails (or fallback to SMTP_USER if sandbox)
+// Helper: Normalize & validate email addresses
+function normalizeEmail(email) {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+function isRealEmail(email) {
+  const norm = normalizeEmail(email);
+  return !!(norm && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(norm) && !norm.endsWith('@toat.sandbox'));
+}
+
+// Helper: Get current date parts in Asia/Bangkok timezone
+function getBangkokDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = parseInt(p.value, 10);
+  }
+  return { year: map.year, month: map.month, day: map.day };
+}
+
+// Helper: Calculate current reporting cycle month (previous month in Asia/Bangkok)
+function getCurrentReportCycle(date = new Date()) {
+  const { year, month } = getBangkokDateParts(date);
+  let cycleYear = year;
+  let cycleMonth = month - 1;
+  if (cycleMonth === 0) {
+    cycleMonth = 12;
+    cycleYear -= 1;
+  }
+  return `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
+}
+
+// Helper: Normalize report_month_year (trim, convert BE >= 2400 to AD, zero-pad month)
+function normalizeReportMonthYear(val) {
+  if (!val) return '';
+  const raw = String(val).trim();
+  const match = raw.match(/^(\d{4})[-/](\d{1,2})/);
+  if (!match) return raw;
+  let yr = parseInt(match[1], 10);
+  const mo = parseInt(match[2], 10);
+  if (isNaN(yr) || isNaN(mo) || mo < 1 || mo > 12) return raw;
+  while (yr >= 2400) yr -= 543;
+  return `${yr}-${String(mo).padStart(2, '0')}`;
+}
+
+// Helper: Get all approved real Admin emails (fallback to SMTP_USER only if no real admin email exists)
 async function getAdminEmails() {
   try {
-    const admins = await dbAll("SELECT email FROM users WHERE role = 'Admin'");
+    const admins = await dbAll("SELECT email FROM users WHERE role = 'Admin' AND COALESCE(is_approved, 0) = 1");
     const adminEmails = [];
     for (const admin of admins) {
-      if (admin.email) {
-        if (admin.email.endsWith('@toat.sandbox')) {
-          if (process.env.SMTP_USER && !adminEmails.includes(process.env.SMTP_USER)) {
-            adminEmails.push(process.env.SMTP_USER);
-          }
-        } else {
-          if (!adminEmails.includes(admin.email)) {
-            adminEmails.push(admin.email);
-          }
-        }
+      const norm = normalizeEmail(admin.email);
+      if (isRealEmail(norm) && !adminEmails.includes(norm)) {
+        adminEmails.push(norm);
       }
     }
-    if (adminEmails.length === 0 && process.env.SMTP_USER) {
-      adminEmails.push(process.env.SMTP_USER);
+    if (adminEmails.length === 0 && isRealEmail(process.env.SMTP_USER)) {
+      adminEmails.push(normalizeEmail(process.env.SMTP_USER));
     }
     return adminEmails;
   } catch (error) {
     console.error('Error in getAdminEmails:', error);
-    return process.env.SMTP_USER ? [process.env.SMTP_USER] : [];
+    return isRealEmail(process.env.SMTP_USER) ? [normalizeEmail(process.env.SMTP_USER)] : [];
   }
 }
 
-// Helper: Notify Admin and Staff about new report submission
+// Helper: Notify Admin, responsible project staff (Write), and custom notification emails (deduplicated)
 async function notifyReportSubmission(projectId, reportMonthYear, reporterName) {
   try {
     const project = await dbGet('SELECT project_name FROM projects WHERE id = ?', [projectId]);
     if (!project) return;
 
-    // Get all Admin Emails
-    const adminEmails = await getAdminEmails();
+    const sentEmails = new Set();
 
-    // Send email to all Admins
+    // 1. Send email to all Admins
+    const adminEmails = await getAdminEmails();
     for (const adminEmail of adminEmails) {
+      const norm = normalizeEmail(adminEmail);
+      if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+      sentEmails.add(norm);
       const subject = `[TOAT Sandbox] มีการส่งรายงานความคืบหน้าโครงการ: ${project.project_name}`;
       const text = `เรียน ผู้ดูแลระบบ,\n\nโครงการ "${project.project_name}" ได้ทำการบันทึกและยื่นส่งรายงานความคืบหน้าประจำรอบเดือน ${reportMonthYear} เรียบร้อยแล้ว\n\n- ผู้รายงาน: ${reporterName}\n- สถานะ: ยื่นส่งแล้ว (Submitted)\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อทำการตรวจสอบและพิจารณาอนุมัติรายงานดังกล่าว.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-      sendEmailNotification(adminEmail, subject, text).catch(err => console.error(`Failed to notify admin ${adminEmail} on report submission:`, err));
+      sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify admin ${norm} on report submission:`, err));
     }
 
-    // Query all staff assigned to the project
+    // 2. Query only approved Project Submitters with Write permission on this project
     const assignedUsers = await dbAll(`
       SELECT u.email, u.username FROM users u
       JOIN project_assignments pa ON u.id = pa.user_id
       WHERE pa.project_id = ?
+        AND u.role = 'Project Submitter'
+        AND COALESCE(pa.permission_type, 'Write') = 'Write'
+        AND COALESCE(u.is_approved, 0) = 1
     `, [projectId]);
 
     for (const user of assignedUsers) {
-      if (user.email && !user.email.endsWith('@toat.sandbox')) {
-        const subject = `[TOAT Sandbox] ยืนยันการส่งรายงานโครงการ: ${project.project_name}`;
-        const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nระบบได้รับข้อมูลการบันทึกและยื่นส่งรายงานความคืบหน้าประจำรอบเดือน ${reportMonthYear} ของโครงการ "${project.project_name}" เรียบร้อยแล้ว\n\n- ผู้รายงาน: ${reporterName}\n- สถานะ: ยื่นส่งแล้ว (Submitted)\n\nคุณสามารถเข้าสู่ระบบเพื่อติดตามสถานะการอนุมัติและการให้คำแนะนำของผู้บริหาร/ผู้ดูแลระบบได้ตลอดเวลา.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-        sendEmailNotification(user.email, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on report submission:`, err));
-      }
+      const norm = normalizeEmail(user.email);
+      if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+      sentEmails.add(norm);
+      const subject = `[TOAT Sandbox] ยืนยันการส่งรายงานโครงการ: ${project.project_name}`;
+      const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nระบบได้รับข้อมูลการบันทึกและยื่นส่งรายงานความคืบหน้าประจำรอบเดือน ${reportMonthYear} ของโครงการ "${project.project_name}" เรียบร้อยแล้ว\n\n- ผู้รายงาน: ${reporterName}\n- สถานะ: ยื่นส่งแล้ว (Submitted)\n\nคุณสามารถเข้าสู่ระบบเพื่อติดตามสถานะการอนุมัติและการให้คำแนะนำของผู้บริหาร/ผู้ดูแลระบบได้ตลอดเวลา.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
+      sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on report submission:`, err));
     }
 
-    // Query all custom report notification emails
+    // 3. Query custom report notification emails (deduplicated)
     const customEmails = await dbAll("SELECT email FROM report_notification_emails");
     for (const item of customEmails) {
-      if (item.email) {
-        const subject = `[TOAT Sandbox] แจ้งเตือน: มีการส่งรายงานความคืบหน้าโครงการ: ${project.project_name}`;
-        const text = `เรียน ผู้เกี่ยวข้อง,\n\nโครงการ "${project.project_name}" ได้ทำการบันทึกและยื่นส่งรายงานความคืบหน้าประจำรอบเดือน ${reportMonthYear} เรียบร้อยแล้ว\n\n- ผู้รายงาน: ${reporterName}\n- สถานะ: ยื่นส่งแล้ว (Submitted)\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-        sendEmailNotification(item.email, subject, text).catch(err => console.error(`Failed to notify custom email ${item.email} on report submission:`, err));
-      }
+      const norm = normalizeEmail(item.email);
+      if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+      sentEmails.add(norm);
+      const subject = `[TOAT Sandbox] แจ้งเตือน: มีการส่งรายงานความคืบหน้าโครงการ: ${project.project_name}`;
+      const text = `เรียน ผู้เกี่ยวข้อง,\n\nโครงการ "${project.project_name}" ได้ทำการบันทึกและยื่นส่งรายงานความคืบหน้าประจำรอบเดือน ${reportMonthYear} เรียบร้อยแล้ว\n\n- ผู้รายงาน: ${reporterName}\n- สถานะ: ยื่นส่งแล้ว (Submitted)\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
+      sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify custom email ${norm} on report submission:`, err));
     }
   } catch (error) {
     console.error('Error in notifyReportSubmission:', error);
   }
 }
 
-// Helper: Notify Staff about report status updates
-async function notifyReportStatusUpdate(reportId, status) {
+// Helper: Notify responsible Staff (Write) and custom notification emails about report status updates (deduplicated)
+async function notifyReportStatusUpdate(reportId, status, commentText = '') {
   try {
     const report = await dbGet('SELECT project_id, report_month_year FROM monthly_reports WHERE id = ?', [reportId]);
     if (!report) return;
@@ -191,37 +242,44 @@ async function notifyReportStatusUpdate(reportId, status) {
       'Draft': 'ส่งกลับมาแก้ไข (Draft/Needs Revision)' 
     };
     const statusText = statusMap[status] || status;
+    const commentLine = commentText ? `\n- ข้อเสนอแนะ/เหตุผลเพิ่มเติม: "${commentText}"` : '';
+    const sentEmails = new Set();
 
     const assignedUsers = await dbAll(`
       SELECT u.email, u.username FROM users u
       JOIN project_assignments pa ON u.id = pa.user_id
       WHERE pa.project_id = ?
+        AND u.role = 'Project Submitter'
+        AND COALESCE(pa.permission_type, 'Write') = 'Write'
+        AND COALESCE(u.is_approved, 0) = 1
     `, [report.project_id]);
 
     for (const user of assignedUsers) {
-      if (user.email && !user.email.endsWith('@toat.sandbox')) {
-        const subject = `[TOAT Sandbox] อัปเดตสถานะรายงานโครงการ: ${project.project_name}`;
-        const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nรายงานความคืบหน้าประจำรอบเดือน ${report.report_month_year} ของโครงการ "${project.project_name}" ได้รับการปรับปรุงสถานะโดยผู้ดูแลระบบ/ผู้บริหารเรียบร้อยแล้ว:\n\n- สถานะใหม่: ${statusText}\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อตรวจสอบรายละเอียดหรือข้อเสนอแนะความเห็นเพิ่มเติม.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-        sendEmailNotification(user.email, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on status update:`, err));
-      }
+      const norm = normalizeEmail(user.email);
+      if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+      sentEmails.add(norm);
+      const subject = `[TOAT Sandbox] อัปเดตสถานะรายงานโครงการ: ${project.project_name}`;
+      const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nรายงานความคืบหน้าประจำรอบเดือน ${report.report_month_year} ของโครงการ "${project.project_name}" ได้รับการปรับปรุงสถานะโดยผู้ดูแลระบบ/ผู้บริหารเรียบร้อยแล้ว:\n\n- สถานะใหม่: ${statusText}${commentLine}\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อตรวจสอบรายละเอียดหรือข้อเสนอแนะความเห็นเพิ่มเติม.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
+      sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on status update:`, err));
     }
 
-    // Query all custom report notification emails
+    // Query custom report notification emails (deduplicated)
     const customEmails = await dbAll("SELECT email FROM report_notification_emails");
     for (const item of customEmails) {
-      if (item.email) {
-        const subject = `[TOAT Sandbox] แจ้งเตือน: อัปเดตสถานะรายงานโครงการ: ${project.project_name}`;
-        const text = `เรียน ผู้เกี่ยวข้อง,\n\nรายงานความคืบหน้าประจำรอบเดือน ${report.report_month_year} ของโครงการ "${project.project_name}" ได้รับการปรับปรุงสถานะโดยผู้ดูแลระบบ/ผู้บริหารเรียบร้อยแล้ว:\n\n- สถานะใหม่: ${statusText}\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-        sendEmailNotification(item.email, subject, text).catch(err => console.error(`Failed to notify custom email ${item.email} on status update:`, err));
-      }
+      const norm = normalizeEmail(item.email);
+      if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+      sentEmails.add(norm);
+      const subject = `[TOAT Sandbox] แจ้งเตือน: อัปเดตสถานะรายงานโครงการ: ${project.project_name}`;
+      const text = `เรียน ผู้เกี่ยวข้อง,\n\nรายงานความคืบหน้าประจำรอบเดือน ${report.report_month_year} ของโครงการ "${project.project_name}" ได้รับการปรับปรุงสถานะโดยผู้ดูแลระบบ/ผู้บริหารเรียบร้อยแล้ว:\n\n- สถานะใหม่: ${statusText}${commentLine}\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
+      sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify custom email ${norm} on status update:`, err));
     }
   } catch (error) {
     console.error('Error in notifyReportStatusUpdate:', error);
   }
 }
 
-// Helper: Notify Admin or Staff about comments added
-async function notifyCommentAdded(reportId, commenterName, commenterRole, commentText) {
+// Helper: Notify Admin or responsible Staff about comments added (deduplicated)
+async function notifyCommentAdded(reportId, commenterName, commenterRole, commentText, commenterEmail = '') {
   try {
     const report = await dbGet('SELECT project_id, report_month_year FROM monthly_reports WHERE id = ?', [reportId]);
     if (!report) return;
@@ -229,29 +287,40 @@ async function notifyCommentAdded(reportId, commenterName, commenterRole, commen
     const project = await dbGet('SELECT project_name FROM projects WHERE id = ?', [report.project_id]);
     if (!project) return;
 
+    const sentEmails = new Set();
+    const selfNorm = normalizeEmail(commenterEmail);
+    if (selfNorm) sentEmails.add(selfNorm);
+
     if (commenterRole === 'Admin' || commenterRole === 'Executive') {
-      // Notify staff
+      // Notify responsible staff (Write)
       const assignedUsers = await dbAll(`
         SELECT u.email, u.username FROM users u
         JOIN project_assignments pa ON u.id = pa.user_id
         WHERE pa.project_id = ?
+          AND u.role = 'Project Submitter'
+          AND COALESCE(pa.permission_type, 'Write') = 'Write'
+          AND COALESCE(u.is_approved, 0) = 1
       `, [report.project_id]);
 
       for (const user of assignedUsers) {
-        if (user.email && !user.email.endsWith('@toat.sandbox')) {
-          const subject = `[TOAT Sandbox] ข้อเสนอแนะใหม่ในรายงานโครงการ: ${project.project_name}`;
-          const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nคุณ ${commenterName} (${commenterRole}) ได้เพิ่มข้อเสนอแนะ/ความคิดเห็นใหม่ในรายงานประจำเดือน ${report.report_month_year} ของโครงการ "${project.project_name}":\n\n"${commentText}"\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อตรวจสอบรายละเอียดหรือตอบกลับข้อเสนอแนะ.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-          sendEmailNotification(user.email, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on new comment:`, err));
-        }
+        const norm = normalizeEmail(user.email);
+        if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+        sentEmails.add(norm);
+        const subject = `[TOAT Sandbox] ข้อเสนอแนะใหม่ในรายงานโครงการ: ${project.project_name}`;
+        const text = `เรียน คุณ ${user.username} (ทีมงานผู้ดูแลโครงการ),\n\nคุณ ${commenterName} (${commenterRole}) ได้เพิ่มข้อเสนอแนะ/ความคิดเห็นใหม่ในรายงานประจำเดือน ${report.report_month_year} ของโครงการ "${project.project_name}":\n\n"${commentText}"\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อตรวจสอบรายละเอียดหรือตอบกลับข้อเสนอแนะ.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
+        sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify user ${user.username} on new comment:`, err));
       }
     } else {
       // Notify all Admins
       const adminEmails = await getAdminEmails();
 
       for (const adminEmail of adminEmails) {
+        const norm = normalizeEmail(adminEmail);
+        if (!isRealEmail(norm) || sentEmails.has(norm)) continue;
+        sentEmails.add(norm);
         const subject = `[TOAT Sandbox] มีการตอบกลับข้อเสนอแนะในรายงานโครงการ: ${project.project_name}`;
         const text = `เรียน ผู้ดูแลระบบ,\n\nคุณ ${commenterName} ได้เพิ่มความคิดเห็น/ตอบกลับในรายงานประจำเดือน ${report.report_month_year} ของโครงการ "${project.project_name}":\n\n"${commentText}"\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อตรวจสอบความคิดเห็นดังกล่าว.\n\nขอแสดงความนับถือ,\nระบบ TOAT Sandbox Tracker`;
-        sendEmailNotification(adminEmail, subject, text).catch(err => console.error(`Failed to notify admin ${adminEmail} on new comment:`, err));
+        sendEmailNotification(norm, subject, text).catch(err => console.error(`Failed to notify admin ${norm} on new comment:`, err));
       }
     }
   } catch (error) {
@@ -623,15 +692,8 @@ app.get('/api/projects/stats', requireLogin, async (req, res) => {
 app.get('/api/projects', requireLogin, async (req, res) => {
   const { id: userId, role } = req.session.user;
   
-  // Calculate current reporting cycle month (previous month)
-  const now = new Date();
-  let cycleYear = now.getFullYear();
-  let cycleMonth = now.getMonth();
-  if (cycleMonth === 0) {
-    cycleMonth = 12;
-    cycleYear -= 1;
-  }
-  const reportMonthYear = `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
+  // Calculate current reporting cycle month (previous month in Asia/Bangkok timezone)
+  const reportMonthYear = getCurrentReportCycle();
 
   try {
     let query = `
@@ -659,12 +721,14 @@ app.get('/api/projects', requireLogin, async (req, res) => {
         (
           SELECT status 
           FROM monthly_reports mr 
-          WHERE mr.project_id = p.id AND mr.report_month_year = ?
+          WHERE mr.project_id = p.id AND TRIM(mr.report_month_year) = ?
+          ORDER BY mr.id DESC LIMIT 1
         ) as current_report_status,
         (
           SELECT id 
           FROM monthly_reports mr 
-          WHERE mr.project_id = p.id AND mr.report_month_year = ?
+          WHERE mr.project_id = p.id AND TRIM(mr.report_month_year) = ?
+          ORDER BY mr.id DESC LIMIT 1
         ) as current_report_id,
         (
           CASE 
@@ -681,7 +745,25 @@ app.get('/api/projects', requireLogin, async (req, res) => {
     let params = [reportMonthYear, reportMonthYear, role, role, userId];
 
     const projects = await dbAll(query, params);
-    res.json(projects);
+    const allCycleReports = await dbAll(
+      `SELECT id, project_id, report_month_year, status FROM monthly_reports ORDER BY id DESC`
+    );
+    const matchedByProject = new Map();
+    for (const r of allCycleReports) {
+      if (normalizeReportMonthYear(r.report_month_year) === reportMonthYear && !matchedByProject.has(r.project_id)) {
+        matchedByProject.set(r.project_id, r);
+      }
+    }
+    const enriched = projects.map(p => {
+      const match = matchedByProject.get(p.id);
+      return {
+        ...p,
+        current_report_cycle: reportMonthYear,
+        current_report_status: match ? match.status : p.current_report_status,
+        current_report_id: match ? match.id : p.current_report_id
+      };
+    });
+    res.json(enriched);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1424,13 +1506,14 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
   const report_file = req.file ? fileToBase64(req.file) : null;
   const report_file_name = req.file ? req.file.originalname : null;
 
-  if (!report_month_year) return res.status(400).json({ error: 'Month/Year is required' });
+  const normalizedMonthYear = normalizeReportMonthYear(report_month_year);
+  if (!normalizedMonthYear || !/^\d{4}-\d{2}$/.test(normalizedMonthYear)) {
+    return res.status(400).json({ error: 'รูปแบบรอบรายงานประจำเดือนไม่ถูกต้อง (YYYY-MM)' });
+  }
 
   try {
     const canEdit = await checkProjectEditAccess(userId, role, projectId);
     if (!canEdit) return res.status(403).json({ error: 'Access denied' });
-
-    const submitted_at = status === 'Submitted' ? new Date().toISOString() : null;
 
     // Create a composite string for issues_and_solutions to maintain backward compatibility
     const issues_and_solutions_composite = issues_obstacles 
@@ -1438,11 +1521,24 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
       : (issues_and_solutions || '');
 
     // Check if report already exists (since project_id + month is unique)
-    const existing = await dbGet('SELECT id FROM monthly_reports WHERE project_id = ? AND report_month_year = ?', [projectId, report_month_year]);
+    const existing = await dbGet(
+      'SELECT id, status FROM monthly_reports WHERE project_id = ? AND TRIM(report_month_year) = ?',
+      [projectId, normalizedMonthYear]
+    );
+    
+    const validStatuses = ['Draft', 'Submitted', 'Approved'];
+    let targetStatus = validStatuses.includes(status) ? status : (existing ? existing.status : 'Draft');
+    // Prevent non-Admin edits from accidentally downgrading an already-Approved report back to Draft/Submitted
+    if (existing && existing.status === 'Approved' && role !== 'Admin' && targetStatus !== 'Approved') {
+      targetStatus = 'Approved';
+    }
+    const shouldNotifySubmission = targetStatus === 'Submitted' && (!existing || existing.status !== 'Submitted');
+    const submitted_at = targetStatus === 'Submitted' ? new Date().toISOString() : null;
     
     if (existing) {
       // Update
       let query = `UPDATE monthly_reports SET 
+        report_month_year = ?,
         summary = ?, 
         issues_and_solutions = ?, 
         activities_planned = ?, 
@@ -1452,6 +1548,7 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
         reporter_name = ?, 
         status = ?`;
       let params = [
+        normalizedMonthYear,
         summary, 
         issues_and_solutions_composite, 
         activities_planned, 
@@ -1459,7 +1556,7 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
         issues_obstacles, 
         solutions, 
         reporter_name, 
-        status
+        targetStatus
       ];
       if (report_file) {
         query += `, report_file = ?, report_file_name = ?`;
@@ -1475,8 +1572,8 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
 
       await dbRun(query, params);
       
-      if (status === 'Submitted') {
-        notifyReportSubmission(projectId, report_month_year, reporter_name || username);
+      if (shouldNotifySubmission) {
+        notifyReportSubmission(projectId, normalizedMonthYear, reporter_name || username);
       }
       
       res.json({ message: 'Monthly report updated successfully' });
@@ -1500,7 +1597,7 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           projectId, 
-          report_month_year, 
+          normalizedMonthYear, 
           summary, 
           issues_and_solutions_composite, 
           activities_planned, 
@@ -1511,12 +1608,12 @@ app.post('/api/projects/:id/reports', requireLogin, requireRole(['Admin', 'Proje
           report_file,
           report_file_name,
           submitted_at, 
-          status || 'Draft'
+          targetStatus
         ]
       );
 
-      if (status === 'Submitted') {
-        notifyReportSubmission(projectId, report_month_year, reporter_name || username);
+      if (shouldNotifySubmission) {
+        notifyReportSubmission(projectId, normalizedMonthYear, reporter_name || username);
       }
 
       res.status(201).json({ message: 'Monthly report created successfully' });
@@ -1589,16 +1686,16 @@ app.put('/api/reports/:reportId/status', requireLogin, requireRole(['Admin', 'Ex
     await dbRun('UPDATE monthly_reports SET status = ? WHERE id = ?', [status, reportId]);
     
     // If a comment is provided, insert it into report_comments table
-    if (comment && comment.trim()) {
+    const trimmedComment = comment && comment.trim() ? comment.trim() : '';
+    if (trimmedComment) {
       await dbRun(
         'INSERT INTO report_comments (report_id, commenter_name, role, comment_text) VALUES (?, ?, ?, ?)',
-        [reportId, username, role, comment.trim()]
+        [reportId, username, role, trimmedComment]
       );
-      notifyCommentAdded(reportId, username, role, comment.trim());
     }
 
-    // Notify staff assigned to the project about status changes
-    notifyReportStatusUpdate(reportId, status);
+    // Notify staff and notification list once (including the comment if provided)
+    notifyReportStatusUpdate(reportId, status, trimmedComment);
     
     res.json({ message: `Report status updated to ${status}` });
   } catch (error) {
@@ -1730,7 +1827,7 @@ app.post('/api/reports/:reportId/comments', requireLogin, async (req, res) => {
     );
     
     // Notify appropriate users (Admin or project staff) about new comments
-    notifyCommentAdded(reportId, username, role, comment_text);
+    notifyCommentAdded(reportId, username, role, comment_text, req.session.user.email);
     
     res.status(201).json({ message: 'Comment added successfully' });
   } catch (error) {
@@ -1987,80 +2084,151 @@ app.post('/api/notifications/read', requireLogin, async (req, res) => {
 // AUTOMATION & DEADLINE ALERTS TRIGGER
 // ----------------------------------------------------
 
-async function runDeadlineCheck() {
+let isDeadlineCheckRunning = false;
+
+async function runDeadlineCheck({ manual = false } = {}) {
+  if (isDeadlineCheckRunning) {
+    console.log('[DEADLINE CHECKER] Scan already in progress, skipping overlapping run.');
+    return { alertsTriggered: 0, emailsSent: 0, skippedAlreadyNotified: 0, skippedInProgress: true };
+  }
+  isDeadlineCheckRunning = true;
   try {
-    console.log('[DEADLINE CHECKER] Running deadline scanner...');
+    console.log(`[DEADLINE CHECKER] Running deadline scanner (manual=${manual})...`);
     
     // Get deadline setting
     const deadlineSetting = await dbGet("SELECT value FROM settings WHERE key = 'report_deadline_day'");
-    const deadlineDay = parseInt(deadlineSetting ? deadlineSetting.value : '5');
+    const deadlineDay = parseInt(deadlineSetting ? deadlineSetting.value : '5', 10) || 5;
     
-    const now = new Date();
-    const currentDay = now.getDate();
+    // Use Asia/Bangkok timezone consistently (Render servers run in UTC)
+    const { day: currentDay } = getBangkokDateParts();
+    const reportMonthYear = getCurrentReportCycle();
+    console.log(`[DEADLINE CHECKER] Bangkok Day: ${currentDay}. Deadline Day: ${deadlineDay}. Checking report cycle: ${reportMonthYear}`);
     
-    // The previous month cycle that must have reports submitted
-    // E.g., if today is June 10, the cycle is May (2026-05)
-    let cycleYear = now.getFullYear();
-    let cycleMonth = now.getMonth(); // 0-indexed, so 5 means June. We subtract 1 for previous month.
-    
-    if (cycleMonth === 0) {
-      cycleMonth = 12;
-      cycleYear -= 1;
+    // Automatic scans must NOT send overdue reminders before/on the deadline day
+    if (!manual && currentDay <= deadlineDay) {
+      console.log(`[DEADLINE CHECKER] Not past deadline yet (day ${currentDay} <= ${deadlineDay}). Skipping alerts.`);
+      return {
+        alertsTriggered: 0,
+        emailsSent: 0,
+        skippedAlreadyNotified: 0,
+        skippedBeforeDeadline: true,
+        reportMonthYear,
+        deadlineDay,
+        currentDay
+      };
     }
     
-    const reportMonthYear = `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
-    console.log(`[DEADLINE CHECKER] Current Date: Day ${currentDay}. Deadline Day: ${deadlineDay}. Checking report cycle: ${reportMonthYear}`);
-    
-    // Scan all active projects (excluding completed ones)
-    const activeProjects = await dbAll("SELECT id, project_name FROM projects WHERE status != 'Completed'");
-    
-    let alertCount = 0;
-    for (const project of activeProjects) {
-      // Check if a report for this project and cycle has been submitted/approved
-      const report = await dbGet(
-        `SELECT id FROM monthly_reports 
-         WHERE project_id = ? AND report_month_year = ? AND status IN ('Submitted', 'Approved')`,
-        [project.id, reportMonthYear]
-      );
-      
-      if (!report) {
-        // Report is missing/not submitted! Send notification to assigned staff
-        const staff = await dbAll(
-          `SELECT u.id, u.username, u.email 
-           FROM project_assignments pa
-           JOIN users u ON pa.user_id = u.id
-           WHERE pa.project_id = ? AND u.role = 'Project Submitter'`,
-          [project.id]
-        );
-        
-        for (const user of staff) {
-          const msg = `ระบบแจ้งเตือน: โครงการ "${project.project_name}" ยังไม่ได้จัดทำและส่งรายงานประจำเดือนสำหรับรอบการทำงาน ${reportMonthYear} (กำหนดส่งภายในวันที่ ${deadlineDay} ของเดือนนี้) กรุณาดำเนินการจัดส่งผ่านระบบโดยด่วน`;
-          
-          // In-App Notification
-          await dbRun('INSERT INTO notifications (user_id, message) VALUES (?, ?)', [user.id, msg]);
-          
-          // Email Notification
-          const subject = `[TOAT Sandbox] แจ้งเตือนด่วน: กรุณาส่งรายงานประจำเดือนรอบ ${reportMonthYear}`;
-          const text = `เรียนคุณ ${user.username},\n\nโครงการ "${project.project_name}" ที่อยู่ในความดูแลของคุณยังไม่ได้รับการยื่นส่งรายงานสำหรับรอบการทำงานประจำเดือน ${reportMonthYear} ซึ่งผ่านกำหนดเวลาส่ง (วันที่ ${deadlineDay} ของเดือนนี้) เรียบร้อยแล้ว\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อทำการสรุปข้อมูลโครงการและกดส่งรายงานโดยด่วนที่สุด\n\nขอแสดงความนับถือ,\nฝ่ายบริหารโครงการ TOAT Sandbox`;
-          await sendEmailNotification(user.email, subject, text);
-          
-          alertCount++;
-        }
+    // Scan only active, visible, non-suspended projects
+    const activeProjects = await dbAll(
+      `SELECT id, project_name FROM projects 
+       WHERE status != 'Completed' 
+         AND COALESCE(is_hidden, 0) = 0 
+         AND COALESCE(is_suspended, 0) = 0`
+    );
+
+    // Fetch all Submitted/Approved reports once and normalize report_month_year
+    const submittedReports = await dbAll(
+      `SELECT project_id, report_month_year FROM monthly_reports 
+       WHERE TRIM(status) IN ('Submitted', 'Approved')`
+    );
+    const submittedProjectIds = new Set();
+    for (const r of submittedReports) {
+      if (normalizeReportMonthYear(r.report_month_year) === reportMonthYear) {
+        submittedProjectIds.add(Number(r.project_id));
       }
     }
-    console.log(`[DEADLINE CHECKER] Scanning complete. Triggered ${alertCount} alert notification(s).`);
-    return alertCount;
+    
+    let alertCount = 0;
+    let skippedAlreadyNotified = 0;
+    const overdueByUser = new Map(); // user.id -> { user, projects: [] }
+
+    for (const project of activeProjects) {
+      if (submittedProjectIds.has(Number(project.id))) continue;
+
+      // Only notify approved Project Submitters with Write permission
+      const staff = await dbAll(
+        `SELECT u.id, u.username, u.email 
+         FROM project_assignments pa
+         JOIN users u ON pa.user_id = u.id
+         WHERE pa.project_id = ? 
+           AND u.role = 'Project Submitter'
+           AND COALESCE(pa.permission_type, 'Write') = 'Write'
+           AND COALESCE(u.is_approved, 0) = 1`,
+        [project.id]
+      );
+      
+      for (const user of staff) {
+        // Atomically claim alert slot for (project_id, user_id, report_month_year) to prevent duplicate alerts
+        const logRes = await dbRun(
+          `INSERT OR IGNORE INTO deadline_alert_logs (project_id, user_id, report_month_year) VALUES (?, ?, ?)`,
+          [project.id, user.id, reportMonthYear]
+        );
+        if (!logRes.changes) {
+          skippedAlreadyNotified++;
+          continue;
+        }
+
+        const msg = `ระบบแจ้งเตือน: โครงการ "${project.project_name}" ยังไม่ได้จัดทำและส่งรายงานประจำเดือนสำหรับรอบการทำงาน ${reportMonthYear} (กำหนดส่งภายในวันที่ ${deadlineDay} ของเดือนนี้) กรุณาดำเนินการจัดส่งผ่านระบบโดยด่วน`;
+        
+        // In-App Notification
+        await dbRun('INSERT INTO notifications (user_id, message) VALUES (?, ?)', [user.id, msg]);
+        
+        if (!overdueByUser.has(user.id)) {
+          overdueByUser.set(user.id, { user, projects: [] });
+        }
+        overdueByUser.get(user.id).projects.push(project.project_name);
+        alertCount++;
+      }
+    }
+
+    // Send ONE consolidated email per user listing all their newly-alerted overdue projects
+    let emailsSent = 0;
+    const sentEmailSet = new Set();
+    for (const { user, projects: projectNames } of overdueByUser.values()) {
+      const normEmail = normalizeEmail(user.email);
+      if (!isRealEmail(normEmail) || sentEmailSet.has(normEmail)) continue;
+      sentEmailSet.add(normEmail);
+
+      const projectListText = projectNames.map((name, idx) => `${idx + 1}. ${name}`).join('\n');
+      const subject = `[TOAT Sandbox] แจ้งเตือนด่วน: กรุณาส่งรายงานประจำเดือนรอบ ${reportMonthYear}`;
+      const deadlineNote = currentDay > deadlineDay
+        ? `ซึ่งผ่านกำหนดเวลาส่ง (วันที่ ${deadlineDay} ของเดือนนี้) เรียบร้อยแล้ว`
+        : `ซึ่งมีกำหนดเวลาส่งภายในวันที่ ${deadlineDay} ของเดือนนี้`;
+      const text = `เรียนคุณ ${user.username},\n\nโครงการที่อยู่ในความดูแลของคุณดังต่อไปนี้ยังไม่ได้รับการยื่นส่งรายงานสำหรับรอบการทำงานประจำเดือน ${reportMonthYear} ${deadlineNote}:\n\n${projectListText}\n\nกรุณาเข้าสู่ระบบ TOAT Sandbox เพื่อทำการสรุปข้อมูลโครงการและกดส่งรายงาน (สถานะ Submitted) โดยด่วนที่สุด\n\nขอแสดงความนับถือ,\nฝ่ายบริหารโครงการ TOAT Sandbox`;
+      try {
+        await sendEmailNotification(normEmail, subject, text);
+        emailsSent++;
+      } catch (emailErr) {
+        console.error(`[DEADLINE CHECKER] Failed to send email to ${normEmail}:`, emailErr.message);
+      }
+    }
+
+    console.log(`[DEADLINE CHECKER] Scanning complete. Alerts: ${alertCount}, Emails: ${emailsSent}, Skipped (already notified): ${skippedAlreadyNotified}.`);
+    return {
+      alertsTriggered: alertCount,
+      emailsSent,
+      skippedAlreadyNotified,
+      skippedBeforeDeadline: false,
+      reportMonthYear,
+      deadlineDay,
+      currentDay
+    };
   } catch (error) {
     console.error('Error in running deadline check:', error);
     throw error;
+  } finally {
+    isDeadlineCheckRunning = false;
   }
 }
 
 // REST API to manually trigger deadline check (for Admin and Testing)
 app.post('/api/admin/trigger-deadline-check', requireLogin, requireRole(['Admin']), async (req, res) => {
   try {
-    const alertsTriggered = await runDeadlineCheck();
-    res.json({ message: 'สแกนตรวจสอบเสร็จสิ้น', alertsTriggered });
+    const result = await runDeadlineCheck({ manual: true });
+    res.json({
+      message: 'สแกนตรวจสอบเสร็จสิ้น',
+      ...result
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

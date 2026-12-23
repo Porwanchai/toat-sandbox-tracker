@@ -223,6 +223,18 @@ async function initDatabase() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
 
+    // 11c. Deadline Alert Logs Table (prevents duplicate overdue emails across server restarts)
+    await dbRun(`CREATE TABLE IF NOT EXISTS deadline_alert_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      report_month_year TEXT NOT NULL,
+      sent_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(project_id, user_id, report_month_year),
+      FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+    )`);
+
     // 12. Run Migrations for Round 3 (Project Members & Stakeholders columns)
     const pmColumns = await dbAll("PRAGMA table_info(project_members)");
     if (!pmColumns.some(c => c.name === 'employee_id')) {
@@ -346,6 +358,32 @@ async function initDatabase() {
     const paColsLatest = await dbAll("PRAGMA table_info(project_assignments)");
     if (!paColsLatest.some(c => c.name === 'permission_type')) {
       await dbRun("ALTER TABLE project_assignments ADD COLUMN permission_type TEXT DEFAULT 'Write'");
+    }
+
+    // 21. Normalize legacy report_month_year formats (e.g., whitespace, BE years like 2569-05, single-digit months)
+    const allReports = await dbAll("SELECT id, project_id, report_month_year FROM monthly_reports");
+    for (const r of allReports) {
+      if (!r.report_month_year) continue;
+      const raw = String(r.report_month_year).trim();
+      const match = raw.match(/^(\d{4})[-/](\d{1,2})/);
+      if (!match) continue;
+      let yr = parseInt(match[1], 10);
+      const mo = parseInt(match[2], 10);
+      if (isNaN(yr) || isNaN(mo) || mo < 1 || mo > 12) continue;
+      while (yr >= 2400) yr -= 543;
+      const normalized = `${yr}-${String(mo).padStart(2, '0')}`;
+      if (normalized !== r.report_month_year) {
+        const conflict = await dbGet(
+          "SELECT id FROM monthly_reports WHERE project_id = ? AND report_month_year = ? AND id != ?",
+          [r.project_id, normalized, r.id]
+        );
+        if (!conflict) {
+          await dbRun("UPDATE monthly_reports SET report_month_year = ? WHERE id = ?", [normalized, r.id]);
+          console.log(`[MIGRATION] Normalized monthly_reports id=${r.id}: "${r.report_month_year}" -> "${normalized}"`);
+        } else {
+          console.warn(`[MIGRATION] Skipped normalizing monthly_reports id=${r.id} ("${r.report_month_year}") due to existing "${normalized}" (id=${conflict.id})`);
+        }
+      }
     }
 
     console.log('All database tables initialized.');

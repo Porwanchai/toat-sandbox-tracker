@@ -793,7 +793,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let cycleYear = now.getFullYear();
     let cycleMonth = now.getMonth();
     if (cycleMonth === 0) { cycleMonth = 12; cycleYear -= 1; }
-    const reportMonthYear = `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
+    const serverCycle = projects.find(p => p.current_report_cycle)?.current_report_cycle;
+    const reportMonthYear = serverCycle || `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
     const cycleLbl = formatThaiMonthYear(reportMonthYear);
     const dateLbl = formatThaiDate(now);
 
@@ -810,8 +811,9 @@ document.addEventListener('DOMContentLoaded', () => {
       completed: projects.filter(p => p.status === 'Completed').length,
     };
 
-    const reportedProjects = projects.filter(p => p.current_report_status);
-    const unreportedProjects = projects.filter(p => !p.current_report_status);
+    const isReportSubmitted = (s) => ['Submitted', 'Approved', 'Pending'].includes(s);
+    const reportedProjects = projects.filter(p => isReportSubmitted(p.current_report_status));
+    const unreportedProjects = projects.filter(p => !isReportSubmitted(p.current_report_status) && p.status !== 'Completed' && !p.is_suspended);
 
     // Helpers
     function getReportStatusTh(s) {
@@ -2162,15 +2164,17 @@ document.addEventListener('DOMContentLoaded', () => {
         cycleMonth = 12;
         cycleYear -= 1;
       }
-      const reportMonthYear = `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
+      const serverCycle = projects.find(p => p.current_report_cycle)?.current_report_cycle;
+      const reportMonthYear = serverCycle || `${cycleYear}-${String(cycleMonth).padStart(2, '0')}`;
       elements.executiveSummaryCycleLbl.textContent = 'รอบรายงาน: ' + formatThaiMonthYear(reportMonthYear);
 
+      const isReportSubmitted = (s) => ['Submitted', 'Approved', 'Pending'].includes(s);
       const reportedProjects = [];
       const unreportedProjects = [];
       projects.forEach(p => {
-        if (p.current_report_status) {
+        if (isReportSubmitted(p.current_report_status)) {
           reportedProjects.push(p);
-        } else {
+        } else if (p.status !== 'Completed' && !p.is_suspended) {
           unreportedProjects.push(p);
         }
       });
@@ -2194,7 +2198,7 @@ document.addEventListener('DOMContentLoaded', () => {
             statusText = 'อนุมัติแล้ว';
             statusColor = 'var(--success)';
           } else if (p.current_report_status === 'Pending' || p.current_report_status === 'Submitted') {
-            statusText = 'รอตรวจทาน';
+            statusText = 'ส่งแล้ว / รอตรวจ';
             statusColor = 'var(--warning)';
           } else if (p.current_report_status === 'Rejected') {
             statusText = 'ต้องแก้ไข';
@@ -2214,17 +2218,6 @@ document.addEventListener('DOMContentLoaded', () => {
           `;
           elements.listReportedProjects.appendChild(li);
         });
-
-        // Bind click events to view reports on the dashboard list
-        document.querySelectorAll('.view-dashboard-report-btn').forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const reportId = btn.getAttribute('data-report-id');
-            if (reportId) {
-              openReportPreviewModal(reportId);
-            }
-          });
-        });
       }
 
       // Render Unreported
@@ -2240,15 +2233,39 @@ document.addEventListener('DOMContentLoaded', () => {
           li.style.alignItems = 'center';
           li.style.width = '100%';
 
+          const isDraft = p.current_report_status === 'Draft';
+          const badgeLabel = isDraft ? '(ร่าง - ยังไม่กดส่ง)' : '(ค้างส่ง)';
+          const badgeColor = isDraft ? 'var(--warning)' : 'var(--text-muted)';
+          const iconClass = isDraft ? 'fa-file-pen' : 'fa-circle-xmark';
+          const iconColor = isDraft ? 'var(--warning)' : 'var(--danger)';
+
           li.innerHTML = `
-            <span class="li-project-name" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 75%;" title="${p.project_name}">
-              <i class="fa-solid fa-circle-xmark" style="color: var(--danger); margin-right: 5px;"></i> ${p.project_name}
+            <span class="li-project-name" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60%;" title="${p.project_name}">
+              <i class="fa-solid ${iconClass}" style="color: ${iconColor}; margin-right: 5px;"></i> ${p.project_name}
             </span>
-            <span class="li-project-pct" style="font-size: 0.75rem; color: var(--text-muted); white-space: nowrap;">(ค้างส่ง)</span>
+            <div style="display: flex; gap: 0.35rem; align-items: center;">
+              <span class="li-project-pct" style="font-size: 0.75rem; color: ${badgeColor}; white-space: nowrap;">${badgeLabel}</span>
+              ${isDraft && p.current_report_id ? `
+                <button class="btn btn-secondary btn-xs view-dashboard-report-btn" data-report-id="${p.current_report_id}" style="padding: 1px 4px; font-size: 0.7rem; line-height: 1.2; border-radius: 3px;">
+                  <i class="fa-solid fa-eye"></i> ดู
+                </button>
+              ` : ''}
+            </div>
           `;
           elements.listUnreportedProjects.appendChild(li);
         });
       }
+
+      // Bind click events to view reports on the dashboard lists (Reported & Draft)
+      document.querySelectorAll('.view-dashboard-report-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const reportId = btn.getAttribute('data-report-id');
+          if (reportId) {
+            openReportPreviewModal(reportId);
+          }
+        });
+      });
 
       // 6. Update Project Groups Lists (3 Rows)
       const sandboxProjects = projects.filter(p => p.project_group === 'โครงการ TOAT Sandbox');
@@ -2354,13 +2371,22 @@ document.addEventListener('DOMContentLoaded', () => {
             if (p.current_report_status === 'Approved') {
               statusText = 'อนุมัติแล้ว';
               statusColor = '#188038'; // green
-            } else if (p.current_report_status === 'Pending') {
-              statusText = 'รอตรวจทาน';
+            } else if (p.current_report_status === 'Submitted' || p.current_report_status === 'Pending') {
+              statusText = 'ส่งแล้ว / รอตรวจทาน';
               statusColor = '#f2994a'; // orange
+            } else if (p.current_report_status === 'Draft') {
+              statusText = 'ร่าง (ยังไม่ส่ง)';
+              statusColor = '#6b7280'; // gray
             } else if (p.current_report_status === 'Rejected') {
               statusText = 'ต้องแก้ไข';
               statusColor = '#d93025'; // red
             }
+          } else if (p.status === 'Completed') {
+            statusText = 'โครงการเสร็จสิ้น';
+            statusColor = '#188038';
+          } else if (p.is_suspended) {
+            statusText = 'พักการดำเนินการ';
+            statusColor = '#6b7280';
           }
 
           tr.innerHTML = `
@@ -3885,6 +3911,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (fileInput) fileInput.value = ''; // Always reset file input
 
+    // Dynamically manage Approved option so editing an Approved report doesn't silently downgrade it to Draft
+    if (statusInput) {
+      const existingApprovedOpt = statusInput.querySelector('option[value="Approved"]');
+      if (existing && existing.status === 'Approved') {
+        if (!existingApprovedOpt) {
+          const opt = document.createElement('option');
+          opt.value = 'Approved';
+          opt.textContent = 'อนุมัติแล้ว (Approved)';
+          statusInput.appendChild(opt);
+        }
+      } else if (existingApprovedOpt) {
+        existingApprovedOpt.remove();
+      }
+    }
+
     if (existing) {
       if (summaryInput) summaryInput.value = existing.summary || '';
       if (plannedInput) plannedInput.value = existing.activities_planned || '';
@@ -5012,9 +5053,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await API.admin.triggerDeadlineCheck();
       
       let log = `[SYSTEM] การตรวจสอบเสร็จสมบูรณ์!\n`;
-      log += `[RESULT] จำนวนการค้างส่งรายงานที่ตรวจพบและแจ้งเตือน: ${data.alertsTriggered} รายการ\n`;
-      log += `[ACTION] คลัสเตอร์ระบบส่งอีเมลและส่ง In-App Notification สำเร็จแล้ว\n`;
-      log += `[INFO] คุณสามารถเช็ก In-App Notifications ของบัญชี Staff ที่ค้างส่งเพื่อตรวจสอบการแจ้งเตือนเพิ่มเติมได้`;
+      if (data.reportMonthYear) {
+        log += `[CYCLE] รอบรายงานที่ตรวจสอบ: ${data.reportMonthYear} (กำหนดส่งวันที่ ${data.deadlineDay}, วันนี้วันที่ ${data.currentDay})\n`;
+      }
+      log += `[RESULT] แจ้งเตือนใหม่: ${data.alertsTriggered || 0} รายการ | ส่งอีเมลรวม: ${data.emailsSent || 0} ฉบับ\n`;
+      if (data.skippedAlreadyNotified) {
+        log += `[DEDUPE] ข้ามรายการที่เคยแจ้งเตือนแล้วในรอบนี้: ${data.skippedAlreadyNotified} รายการ\n`;
+      }
+      log += `[INFO] ระบบส่งแจ้งเตือนเฉพาะ Staff (Project Submitter) ที่มีสิทธิ์แก้ไข (Write) และยังไม่ได้ส่งรายงานของโครงการที่เปิดใช้งานอยู่เท่านั้น`;
       
       elements.triggerResultLog.textContent += log;
       
