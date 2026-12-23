@@ -823,6 +823,16 @@ app.post('/api/projects', requireLogin, requireRole(['Admin', 'Project Submitter
       projectId, req.session.user.id
     ]);
 
+    // Optional initial budget allocation
+    const initialBudget = parseFloat(req.body.initial_budget);
+    if (Number.isFinite(initialBudget) && initialBudget > 0) {
+      await dbRun(
+        `INSERT INTO budgets (project_id, item_name, detail, budget_type, allocated_amount, spent_amount, payment_type, remarks)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [projectId, 'งบประมาณจัดสรรเริ่มต้นโครงการ', 'บันทึกอัตโนมัติตอนสร้างโครงการ', 'งบลงทุน', initialBudget, 0, 'รายครั้ง (ครั้งเดียว)', null]
+      );
+    }
+
     res.status(201).json({ message: 'Project created successfully', projectId });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -1227,7 +1237,8 @@ app.get('/api/projects/:id/budgets', requireLogin, async (req, res) => {
     const items = await dbAll(
       `SELECT *, (allocated_amount - spent_amount) as remaining_amount 
        FROM budgets 
-       WHERE project_id = ?`,
+       WHERE project_id = ?
+       ORDER BY id ASC`,
       [projectId]
     );
 
@@ -1256,8 +1267,10 @@ app.post('/api/projects/:id/budgets', requireLogin, requireRole(['Admin', 'Proje
   const invoice_file = (req.files && req.files['invoice']) ? fileToBase64(req.files['invoice'][0]) : null;
   const approval_document = (req.files && req.files['approval_doc']) ? fileToBase64(req.files['approval_doc'][0]) : null;
 
-  if (!item_name || allocated_amount === undefined || spent_amount === undefined) {
-    return res.status(400).json({ error: 'Required fields missing' });
+  const allocNum = parseFloat(allocated_amount);
+  const spentNum = parseFloat(spent_amount);
+  if (!item_name || !item_name.trim() || !Number.isFinite(allocNum) || !Number.isFinite(spentNum) || allocNum < 0 || spentNum < 0) {
+    return res.status(400).json({ error: 'กรุณาระบุชื่อรายการ และจำนวนเงินที่ถูกต้อง' });
   }
 
   try {
@@ -1267,8 +1280,8 @@ app.post('/api/projects/:id/budgets', requireLogin, requireRole(['Admin', 'Proje
     await dbRun(
       `INSERT INTO budgets (project_id, item_name, detail, budget_type, budget_type_other, owner_unit, allocated_amount, spent_amount, approval_document, payment_type, payment_evidence, remarks) 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [projectId, item_name, detail||null, budget_type||'งบลงทุน', budget_type_other||null, owner_unit||null,
-       parseFloat(allocated_amount), parseFloat(spent_amount), approval_document, payment_type||'รายครั้ง (ครั้งเดียว)', invoice_file, remarks||null]
+      [projectId, item_name.trim(), detail||null, budget_type||'งบลงทุน', budget_type_other||null, owner_unit||null,
+       allocNum, spentNum, approval_document, payment_type||'รายครั้ง (ครั้งเดียว)', invoice_file, remarks||null]
     );
     res.status(201).json({ message: 'Budget item added successfully' });
   } catch (error) {
@@ -1286,12 +1299,15 @@ app.delete('/api/projects/:id/budgets/:budgetId', requireLogin, requireRole(['Ad
     const canEdit = await checkProjectEditAccess(userId, role, projectId);
     if (!canEdit) return res.status(403).json({ error: 'Access denied' });
 
-    // Clean up uploaded invoice file if exists
-    const budget = await dbGet('SELECT invoice_file FROM budgets WHERE id = ?', [budgetId]);
-    if (budget && budget.invoice_file && budget.invoice_file.startsWith('/uploads/')) {
-      const filePath = path.join(__dirname, budget.invoice_file);
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
+    // Clean up uploaded files if stored locally under /uploads/
+    const budget = await dbGet('SELECT invoice_file, payment_evidence, approval_document FROM budgets WHERE id = ? AND project_id = ?', [budgetId, projectId]);
+    if (!budget) return res.status(404).json({ error: 'ไม่พบรายการงบประมาณนี้' });
+    for (const fileVal of [budget.invoice_file, budget.payment_evidence, budget.approval_document]) {
+      if (fileVal && fileVal.startsWith('/uploads/')) {
+        const filePath = path.join(__dirname, 'public', fileVal);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
       }
     }
 
@@ -1311,24 +1327,27 @@ app.put('/api/projects/:id/budgets/:budgetId', requireLogin, requireRole(['Admin
   const new_invoice = (req.files && req.files['invoice']) ? fileToBase64(req.files['invoice'][0]) : null;
   const new_approval_doc = (req.files && req.files['approval_doc']) ? fileToBase64(req.files['approval_doc'][0]) : null;
 
-  if (!item_name || allocated_amount === undefined || spent_amount === undefined) {
-    return res.status(400).json({ error: 'Required fields missing' });
+  const allocNum = parseFloat(allocated_amount);
+  const spentNum = parseFloat(spent_amount);
+  if (!item_name || !item_name.trim() || !Number.isFinite(allocNum) || !Number.isFinite(spentNum) || allocNum < 0 || spentNum < 0) {
+    return res.status(400).json({ error: 'กรุณาระบุชื่อรายการ และจำนวนเงินที่ถูกต้อง' });
   }
 
   try {
     const canEdit = await checkProjectEditAccess(userId, role, projectId);
     if (!canEdit) return res.status(403).json({ error: 'Access denied' });
 
-    const oldBudget = await dbGet('SELECT payment_evidence, approval_document FROM budgets WHERE id = ?', [budgetId]);
-    const final_invoice = new_invoice || (oldBudget ? oldBudget.payment_evidence : null);
-    const final_approval_doc = new_approval_doc || (oldBudget ? oldBudget.approval_document : null);
+    const oldBudget = await dbGet('SELECT payment_evidence, approval_document FROM budgets WHERE id = ? AND project_id = ?', [budgetId, projectId]);
+    if (!oldBudget) return res.status(404).json({ error: 'ไม่พบรายการงบประมาณที่ต้องการแก้ไข' });
+    const final_invoice = new_invoice || oldBudget.payment_evidence;
+    const final_approval_doc = new_approval_doc || oldBudget.approval_document;
 
     // Clean up replaced files
-    if (new_invoice && oldBudget && oldBudget.payment_evidence && oldBudget.payment_evidence.startsWith('/uploads/')) {
+    if (new_invoice && oldBudget.payment_evidence && oldBudget.payment_evidence.startsWith('/uploads/')) {
       const fp = path.join(__dirname, 'public', oldBudget.payment_evidence);
       if (fs.existsSync(fp)) fs.unlinkSync(fp);
     }
-    if (new_approval_doc && oldBudget && oldBudget.approval_document && oldBudget.approval_document.startsWith('/uploads/')) {
+    if (new_approval_doc && oldBudget.approval_document && oldBudget.approval_document.startsWith('/uploads/')) {
       const fp = path.join(__dirname, 'public', oldBudget.approval_document);
       if (fs.existsSync(fp)) fs.unlinkSync(fp);
     }
@@ -1337,8 +1356,8 @@ app.put('/api/projects/:id/budgets/:budgetId', requireLogin, requireRole(['Admin
       `UPDATE budgets SET item_name=?, detail=?, budget_type=?, budget_type_other=?, owner_unit=?,
        allocated_amount=?, spent_amount=?, approval_document=?, payment_type=?, payment_evidence=?, remarks=?
        WHERE id=? AND project_id=?`,
-      [item_name, detail||null, budget_type||'งบลงทุน', budget_type_other||null, owner_unit||null,
-       parseFloat(allocated_amount), parseFloat(spent_amount), final_approval_doc, payment_type||'รายครั้ง (ครั้งเดียว)', final_invoice, remarks||null,
+      [item_name.trim(), detail||null, budget_type||'งบลงทุน', budget_type_other||null, owner_unit||null,
+       allocNum, spentNum, final_approval_doc, payment_type||'รายครั้ง (ครั้งเดียว)', final_invoice, remarks||null,
        budgetId, projectId]
     );
     res.json({ message: 'Budget item updated successfully' });

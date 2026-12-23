@@ -1196,6 +1196,19 @@ body {
   background-color: rgba(255, 255, 255, 0.5);
 }
 
+.sticky-col-right {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background-color: #ffffff;
+  box-shadow: -4px 0 8px rgba(15, 23, 42, 0.06);
+}
+
+thead .sticky-col-right {
+  background-color: #f8fafc;
+  z-index: 3;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

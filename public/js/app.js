@@ -2582,7 +2582,7 @@ document.addEventListener('DOMContentLoaded', () => {
                   </div>
                   
                   <div style="display: flex; align-items: center; gap: 1.5rem; flex-shrink: 0;">
-                    <div class="project-card-budget">
+                    <div class="project-card-budget open-workspace-budget-btn" data-id="${p.id}" title="คลิกเพื่อดู/แก้ไขงบประมาณโครงการ" style="cursor: pointer;">
                       <span>งบจัดสรร</span>
                       <strong>${formatTHB(p.total_allocated || 0)}</strong>
                     </div>
@@ -2610,28 +2610,22 @@ document.addEventListener('DOMContentLoaded', () => {
         });
       });
 
+      // Click on budget total on project card opens workspace directly on Budget tab
+      document.querySelectorAll('.project-card .open-workspace-budget-btn').forEach(el => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const pid = el.getAttribute('data-id');
+          state.activeProjectId = pid;
+          showView('project-workspace');
+          document.querySelector('.tab-btn[data-tab="tab-budget"]')?.click();
+        });
+      });
+
       // Bind edit triggers
       document.querySelectorAll('.project-card .edit-proj-btn').forEach(btn => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const pid = btn.getAttribute('data-id');
-          try {
-            const p = await API.projects.get(pid);
-            document.getElementById('edit-project-id').value = p.id;
-            document.getElementById('proj-name-input').value = p.project_name;
-            document.getElementById('proj-desc-input').value = p.description || '';
-            document.getElementById('proj-objectives-input').value = p.objectives || '';
-            document.getElementById('proj-scope-input').value = p.scope || '';
-            document.getElementById('proj-targets-input').value = p.targets || '';
-            document.getElementById('proj-strategic-input').value = p.strategic_alignment || '';
-            document.getElementById('proj-values-input').value = p.values_alignment || '';
-            document.getElementById('proj-status-input').value = p.status;
-            document.getElementById('proj-group-input').value = p.project_group || 'โครงการ TOAT Sandbox';
-            document.getElementById('proj-logo-input').value = ''; // Reset file input
-            elements.modalCreateProject.showModal();
-          } catch (err) {
-            alert('ไม่สามารถโหลดข้อมูลโครงการได้: ' + err.message);
-          }
+          await openEditProjectModal(btn.getAttribute('data-id'));
         });
       });
 
@@ -2695,23 +2689,160 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Create Project Modal controls
-  elements.openCreateProjectModalBtn.addEventListener('click', () => {
+  // Track which project the budget modal is currently operating on
+  let _activeBudgetProjectId = null;
+
+  function findDuplicateBudgetKeys(items) {
+    const counts = new Map();
+    for (const b of items || []) {
+      const key = `${(b.item_name || '').trim().toLowerCase()}|${Number(b.allocated_amount) || 0}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const dups = new Set();
+    for (const [k, c] of counts.entries()) {
+      if (c > 1) dups.add(k);
+    }
+    return dups;
+  }
+
+  function openAddBudgetModalForProject(pid) {
+    _activeBudgetProjectId = String(pid);
+    elements.formAddBudget.reset();
+    document.getElementById('edit-budget-id').value = '';
+    document.getElementById('bud-invoice-display').innerHTML = '';
+    document.getElementById('bud-approval-doc-display').innerHTML = '';
+    document.getElementById('bud-type-other-group').style.display = 'none';
+    document.getElementById('bud-remaining-display').textContent = '฿0.00 (0%)';
+    document.getElementById('bud-remaining-display').style.color = '';
+    elements.modalAddBudget.showModal();
+  }
+
+  function openEditBudgetModalForItem(pid, b) {
+    _activeBudgetProjectId = String(pid);
+    document.getElementById('edit-budget-id').value = b.id;
+    document.getElementById('bud-name-input').value = b.item_name || '';
+    document.getElementById('bud-detail-input').value = b.detail || '';
+    document.getElementById('bud-type-input').value = b.budget_type || 'งบลงทุน';
+    document.getElementById('bud-type-other-input').value = b.budget_type_other || '';
+    document.getElementById('bud-owner-input').value = b.owner_unit || '';
+    document.getElementById('bud-allocated-input').value = b.allocated_amount ?? 0;
+    document.getElementById('bud-spent-input').value = b.spent_amount ?? 0;
+
+    // Safely set payment type (handle legacy values from old data)
+    const paymentTypeVal = b.payment_type || 'รายครั้ง (ครั้งเดียว)';
+    const paymentTypeSelect = document.getElementById('bud-payment-type-input');
+    const validPaymentTypes = Array.from(paymentTypeSelect.options).map(o => o.value);
+    paymentTypeSelect.value = validPaymentTypes.includes(paymentTypeVal) ? paymentTypeVal : 'รายครั้ง (ครั้งเดียว)';
+
+    document.getElementById('bud-remarks-input').value = b.remarks || '';
+    document.getElementById('bud-invoice-input').value = '';
+    document.getElementById('bud-approval-doc-input').value = '';
+
+    // Show existing file info
+    const invUrl = b.payment_evidence || '';
+    const approvalUrl = b.approval_document || '';
+    document.getElementById('bud-invoice-display').innerHTML = invUrl
+      ? `<a href="${invUrl}" target="_blank" style="color:var(--primary)">📎 ดูไฟล์หลักฐานเดิม</a> (อัปโหลดใหม่เพื่อแทนที่)`
+      : '';
+    document.getElementById('bud-approval-doc-display').innerHTML = approvalUrl
+      ? `<a href="${approvalUrl}" target="_blank" style="color:var(--primary)">📎 ดูเอกสารอนุมัติเดิม</a> (อัปโหลดใหม่เพื่อแทนที่)`
+      : '';
+
+    // Toggle other field visibility
+    const typeSelect = document.getElementById('bud-type-input');
+    const otherGroup = document.getElementById('bud-type-other-group');
+    otherGroup.style.display = typeSelect.value === 'อื่นๆ' ? 'block' : 'none';
+
+    updateBudgetRemainingDisplay();
+    elements.modalAddBudget.showModal();
+  }
+
+  async function refreshAllBudgetViews(pid) {
+    const tasks = [];
+    const editProjId = document.getElementById('edit-project-id')?.value;
+    if (elements.modalCreateProject?.open && editProjId && String(editProjId) === String(pid)) {
+      tasks.push(loadProjectModalBudgets(pid));
+    }
+    if (state.activeProjectId && String(state.activeProjectId) === String(pid)) {
+      tasks.push(loadBudgetTab(pid));
+    }
+    if (state.activeView === 'projects-list') {
+      tasks.push(loadProjectsListData());
+    }
+    await Promise.allSettled(tasks);
+  }
+
+  async function loadProjectModalBudgets(pid) {
+    const totalEl = document.getElementById('proj-modal-budget-total');
+    const spentEl = document.getElementById('proj-modal-budget-spent');
+    const countEl = document.getElementById('proj-modal-budget-count');
+    const tbody = document.getElementById('proj-modal-budget-tbody');
+    if (!tbody) return;
+
+    tbody.innerHTML = '<tr><td colspan="5" class="text-center" style="padding:0.75rem; color:var(--text-muted);">กำลังโหลด...</td></tr>';
+    try {
+      const budgetData = await API.budgets.list(pid);
+      const items = budgetData.items || [];
+      const rollups = budgetData.rollups || { total_allocated: 0, total_spent: 0, total_remaining: 0 };
+
+      if (totalEl) totalEl.textContent = formatTHB(rollups.total_allocated || 0);
+      if (spentEl) spentEl.textContent = formatTHB(rollups.total_spent || 0);
+      if (countEl) countEl.textContent = items.length;
+
+      if (items.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center" style="padding:0.75rem; color:var(--text-muted);">ยังไม่มีรายการงบประมาณ กด "+ เพิ่มรายการงบประมาณ" เพื่อตั้งงบ</td></tr>';
+        return;
+      }
+
+      const dupKeys = findDuplicateBudgetKeys(items);
+      tbody.innerHTML = '';
+      items.forEach((b, idx) => {
+        const key = `${(b.item_name || '').trim().toLowerCase()}|${Number(b.allocated_amount) || 0}`;
+        const dupBadge = dupKeys.has(key)
+          ? ' <span style="background:#fef3c7;color:#b45309;border:1px solid #fcd34d;font-size:0.68rem;padding:1px 5px;border-radius:10px;font-weight:600;white-space:nowrap;">⚠️ อาจซ้ำ</span>'
+          : '';
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td style="padding:0.45rem 0.6rem; color:var(--text-muted);">${idx + 1}</td>
+          <td style="padding:0.45rem 0.6rem;"><strong>${b.item_name || '-'}</strong>${dupBadge}</td>
+          <td style="padding:0.45rem 0.6rem; text-align:right; font-weight:600;">${formatTHB(b.allocated_amount || 0)}</td>
+          <td style="padding:0.45rem 0.6rem; text-align:right; color:var(--danger);">${formatTHB(b.spent_amount || 0)}</td>
+          <td style="padding:0.45rem 0.6rem; text-align:center; white-space:nowrap;">
+            <button type="button" class="btn btn-warning btn-xs proj-modal-edit-bud-btn" style="margin-right:3px;">แก้ไข</button>
+            <button type="button" class="btn btn-danger btn-xs proj-modal-del-bud-btn"><i class="fa-solid fa-trash-can"></i></button>
+          </td>
+        `;
+        tr.querySelector('.proj-modal-edit-bud-btn').addEventListener('click', () => {
+          openEditBudgetModalForItem(pid, b);
+        });
+        tr.querySelector('.proj-modal-del-bud-btn').addEventListener('click', async () => {
+          if (!confirm(`ต้องการลบรายการงบประมาณ "${b.item_name}" (${formatTHB(b.allocated_amount || 0)}) หรือไม่?`)) return;
+          try {
+            await API.budgets.delete(pid, b.id);
+            await refreshAllBudgetViews(pid);
+          } catch (err) {
+            alert('ไม่สามารถลบรายการงบประมาณได้: ' + err.message);
+          }
+        });
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="text-center" style="padding:0.75rem; color:var(--danger);">โหลดงบประมาณไม่สำเร็จ: ${err.message}</td></tr>`;
+    }
+  }
+
+  function openCreateProjectModal() {
     elements.formCreateProject.reset();
     document.getElementById('edit-project-id').value = '';
+    document.getElementById('proj-initial-budget-group')?.classList.remove('hidden');
+    document.getElementById('proj-budget-editor-section')?.classList.add('hidden');
+    const initBud = document.getElementById('proj-initial-budget-input');
+    if (initBud) initBud.value = '';
     elements.modalCreateProject.showModal();
-  });
+  }
 
-  elements.adminCreateProjectBtn.addEventListener('click', () => {
-    elements.formCreateProject.reset();
-    document.getElementById('edit-project-id').value = '';
-    elements.modalCreateProject.showModal();
-  });
-
-  elements.wsEditProjectBtn.addEventListener('click', async () => {
-    const pid = state.activeProjectId;
+  async function openEditProjectModal(pid) {
     if (!pid) return;
-
     try {
       const p = await API.projects.get(pid);
       document.getElementById('edit-project-id').value = p.id;
@@ -2725,11 +2856,29 @@ document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('proj-status-input').value = p.status;
       document.getElementById('proj-group-input').value = p.project_group || 'โครงการ TOAT Sandbox';
       document.getElementById('proj-logo-input').value = ''; // Reset file input
-      
+
+      document.getElementById('proj-initial-budget-group')?.classList.add('hidden');
+      document.getElementById('proj-budget-editor-section')?.classList.remove('hidden');
+      await loadProjectModalBudgets(p.id);
+
       elements.modalCreateProject.showModal();
     } catch (err) {
       alert('ไม่สามารถโหลดข้อมูลโครงการได้: ' + err.message);
     }
+  }
+
+  // Wire "+ เพิ่มรายการงบประมาณ" button inside Edit Project modal
+  document.getElementById('proj-modal-add-budget-btn')?.addEventListener('click', () => {
+    const pid = document.getElementById('edit-project-id').value;
+    if (pid) openAddBudgetModalForProject(pid);
+  });
+
+  // Create Project Modal controls
+  elements.openCreateProjectModalBtn.addEventListener('click', openCreateProjectModal);
+  elements.adminCreateProjectBtn.addEventListener('click', openCreateProjectModal);
+
+  elements.wsEditProjectBtn.addEventListener('click', async () => {
+    await openEditProjectModal(state.activeProjectId);
   });
 
   elements.printProjectReportBtn.addEventListener('click', async () => {
@@ -2764,6 +2913,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const values = document.getElementById('proj-values-input').value;
     const status = document.getElementById('proj-status-input').value;
     const project_group = document.getElementById('proj-group-input').value;
+    const initialBudgetVal = document.getElementById('proj-initial-budget-input')?.value || '';
     const logoFile = document.getElementById('proj-logo-input').files[0];
 
     const formData = new FormData();
@@ -2776,6 +2926,9 @@ document.addEventListener('DOMContentLoaded', () => {
     formData.append('values_alignment', values);
     formData.append('status', status);
     formData.append('project_group', project_group);
+    if (!pid && initialBudgetVal) {
+      formData.append('initial_budget', initialBudgetVal);
+    }
     if (logoFile) {
       formData.append('logo', logoFile);
     }
@@ -3031,11 +3184,16 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const canEdit = state.canEditActiveProject;
       const budgetData = await API.budgets.list(pid);
+      const items = budgetData.items || [];
       
       // Rollups
       elements.wsBudgetAllocated.textContent = formatTHB(budgetData.rollups.total_allocated);
       elements.wsBudgetSpent.textContent = formatTHB(budgetData.rollups.total_spent);
       elements.wsBudgetRemaining.textContent = formatTHB(budgetData.rollups.total_remaining);
+      const itemCountEl = document.getElementById('ws-budget-item-count');
+      if (itemCountEl) {
+        itemCountEl.textContent = `รวมจาก ${items.length} รายการ`;
+      }
 
       // Remaining Color tuning
       if (budgetData.rollups.total_remaining < 0) {
@@ -3045,15 +3203,21 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       elements.wsBudgetTableBody.innerHTML = '';
-      if (budgetData.items.length === 0) {
+      if (items.length === 0) {
         elements.wsBudgetTableBody.innerHTML = '<tr><td colspan="12" class="text-center">ยังไม่มีบันทึกข้อมูลด้านงบประมาณรายจ่าย</td></tr>';
       } else {
-        budgetData.items.forEach(b => {
+        const dupKeys = findDuplicateBudgetKeys(items);
+        items.forEach(b => {
           const tr = document.createElement('tr');
           const remaining = b.remaining_amount;
           const remainingClass = remaining < 0 ? 'text-danger font-weight-700' : 'text-success';
           const remainingPct = b.allocated_amount > 0 ? ((remaining / b.allocated_amount) * 100).toFixed(1) : '0.0';
           const pctClass = parseFloat(remainingPct) < 0 ? 'text-danger' : parseFloat(remainingPct) < 20 ? 'text-warning' : 'text-success';
+
+          const dupKey = `${(b.item_name || '').trim().toLowerCase()}|${Number(b.allocated_amount) || 0}`;
+          const dupBadge = dupKeys.has(dupKey)
+            ? ' <span style="background:#fef3c7;color:#b45309;border:1px solid #fcd34d;font-size:0.68rem;padding:1px 5px;border-radius:10px;font-weight:600;white-space:nowrap;">⚠️ อาจซ้ำ</span>'
+            : '';
 
           // Budget type badge color
           const budgetTypeColors = {
@@ -3067,7 +3231,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
           tr.innerHTML = `
             <td>
-              <div style="font-weight:600; color: var(--text-primary);">${b.item_name}</div>
+              <div style="font-weight:600; color: var(--text-primary);">${b.item_name}${dupBadge}</div>
               ${b.detail ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">${b.detail}</div>` : ''}
             </td>
             <td><span style="background:${typeColor}22; color:${typeColor}; padding:2px 8px; border-radius:20px; font-size:0.75rem; font-weight:600; white-space:nowrap;">${typeLabel}</span></td>
@@ -3088,82 +3252,31 @@ document.addEventListener('DOMContentLoaded', () => {
                 : '<span style="font-size:0.72rem; color:var(--text-muted);">ไม่มี</span>'}
             </td>
             <td style="font-size:0.78rem; color:var(--text-secondary); max-width:130px; word-break:break-word;">${b.remarks || '-'}</td>
-            <td style="text-align:center;">
+            <td class="sticky-col-right" style="text-align:center;">
               ${canEdit ? `
                 <div style="display:flex; gap:0.25rem; justify-content:center;">
-                  <button class="btn btn-warning btn-xs edit-budget-btn" 
-                    data-id="${b.id}" 
-                    data-name="${encodeURIComponent(b.item_name)}" 
-                    data-detail="${encodeURIComponent(b.detail||'')}"
-                    data-budget-type="${encodeURIComponent(b.budget_type||'งบลงทุน')}"
-                    data-budget-type-other="${encodeURIComponent(b.budget_type_other||'')}"
-                    data-owner="${encodeURIComponent(b.owner_unit||'')}"
-                    data-allocated="${b.allocated_amount}" 
-                    data-spent="${b.spent_amount}"
-                    data-payment-type="${encodeURIComponent(b.payment_type||'รายครั้ง (ครั้งเดียว)')}"
-                    data-remarks="${encodeURIComponent(b.remarks||'')}"
-                    data-approval="${b.approval_document||''}"
-                    data-invoice="${b.payment_evidence||''}">แก้ไข</button>
+                  <button class="btn btn-warning btn-xs edit-budget-btn" data-id="${b.id}">แก้ไข</button>
                   <button class="btn btn-danger btn-xs rm-budget-btn" data-id="${b.id}"><i class="fa-solid fa-trash-can"></i></button>
                 </div>
               ` : '-'}
             </td>
           `;
-          elements.wsBudgetTableBody.appendChild(tr);
-        });
-
-        // Bind edits & deletes
-        if (canEdit) {
-          document.querySelectorAll('.edit-budget-btn').forEach(btn => {
-            btn.addEventListener('click', () => {
-              document.getElementById('edit-budget-id').value = btn.getAttribute('data-id');
-              document.getElementById('bud-name-input').value = decodeURIComponent(btn.getAttribute('data-name'));
-              document.getElementById('bud-detail-input').value = decodeURIComponent(btn.getAttribute('data-detail'));
-              document.getElementById('bud-type-input').value = decodeURIComponent(btn.getAttribute('data-budget-type'));
-              document.getElementById('bud-type-other-input').value = decodeURIComponent(btn.getAttribute('data-budget-type-other'));
-              document.getElementById('bud-owner-input').value = decodeURIComponent(btn.getAttribute('data-owner'));
-              document.getElementById('bud-allocated-input').value = btn.getAttribute('data-allocated');
-              document.getElementById('bud-spent-input').value = btn.getAttribute('data-spent');
-              // Safely set payment type (handle legacy values from old data)
-              const paymentTypeVal = decodeURIComponent(btn.getAttribute('data-payment-type'));
-              const paymentTypeSelect = document.getElementById('bud-payment-type-input');
-              const validPaymentTypes = Array.from(paymentTypeSelect.options).map(o => o.value);
-              paymentTypeSelect.value = validPaymentTypes.includes(paymentTypeVal) ? paymentTypeVal : 'รายครั้ง (ครั้งเดียว)';
-              document.getElementById('bud-remarks-input').value = decodeURIComponent(btn.getAttribute('data-remarks'));
-              document.getElementById('bud-invoice-input').value = '';
-              document.getElementById('bud-approval-doc-input').value = '';
-
-              // Show existing file info
-              const invUrl = btn.getAttribute('data-invoice');
-              const approvalUrl = btn.getAttribute('data-approval');
-              document.getElementById('bud-invoice-display').innerHTML = invUrl 
-                ? `<a href="${invUrl}" target="_blank" style="color:var(--primary)">📎 ดูไฟล์หลักฐานเดิม</a> (อัปโหลดใหม่เพื่อแทนที่)`
-                : '';
-              document.getElementById('bud-approval-doc-display').innerHTML = approvalUrl 
-                ? `<a href="${approvalUrl}" target="_blank" style="color:var(--primary)">📎 ดูเอกสารอนุมัติเดิม</a> (อัปโหลดใหม่เพื่อแทนที่)`
-                : '';
-
-              // Toggle other field visibility
-              const typeSelect = document.getElementById('bud-type-input');
-              const otherGroup = document.getElementById('bud-type-other-group');
-              otherGroup.style.display = typeSelect.value === 'อื่นๆ' ? 'block' : 'none';
-
-              // Update remaining display
-              updateBudgetRemainingDisplay();
-              elements.modalAddBudget.showModal();
+          if (canEdit) {
+            tr.querySelector('.edit-budget-btn').addEventListener('click', () => {
+              openEditBudgetModalForItem(pid, b);
             });
-          });
-
-          document.querySelectorAll('.rm-budget-btn').forEach(btn => {
-            btn.addEventListener('click', async () => {
-              if (confirm('คุณต้องการลบรายการงบประมาณรายจ่ายรายการนี้หรือไม่?')) {
-                await API.budgets.delete(pid, btn.getAttribute('data-id'));
-                loadBudgetTab(pid);
-                loadWorkspaceData();
+            tr.querySelector('.rm-budget-btn').addEventListener('click', async () => {
+              if (!confirm(`คุณต้องการลบรายการงบประมาณ "${b.item_name}" (${formatTHB(b.allocated_amount)}) หรือไม่?`)) return;
+              try {
+                await API.budgets.delete(pid, b.id);
+                await refreshAllBudgetViews(pid);
+              } catch (err) {
+                alert('ไม่สามารถลบรายการงบประมาณได้: ' + err.message);
               }
             });
-          });
-        }
+          }
+          elements.wsBudgetTableBody.appendChild(tr);
+        });
       }
 
     } catch (err) {
@@ -3193,14 +3306,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Budget Modal trigger
   elements.addBudgetItemBtn.addEventListener('click', () => {
-    elements.formAddBudget.reset();
-    document.getElementById('edit-budget-id').value = '';
-    document.getElementById('bud-invoice-display').innerHTML = '';
-    document.getElementById('bud-approval-doc-display').innerHTML = '';
-    document.getElementById('bud-type-other-group').style.display = 'none';
-    document.getElementById('bud-remaining-display').textContent = '฿0.00 (0%)';
-    document.getElementById('bud-remaining-display').style.color = '';
-    elements.modalAddBudget.showModal();
+    openAddBudgetModalForProject(state.activeProjectId);
   });
 
   // Live remaining calculation in modal
@@ -3210,8 +3316,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   elements.formAddBudget.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const pid = state.activeProjectId;
+    const pid = _activeBudgetProjectId || state.activeProjectId;
     const bid = document.getElementById('edit-budget-id').value;
+    const submitBtn = document.getElementById('btn-submit-budget');
+    if (!pid) {
+      alert('ไม่พบรหัสโครงการ');
+      return;
+    }
+    if (submitBtn && submitBtn.disabled) return; // Prevent double submit
+
+    const origBtnHTML = submitBtn ? submitBtn.innerHTML : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> กำลังบันทึก...';
+    }
+
     const formData = new FormData(elements.formAddBudget);
 
     try {
@@ -3223,10 +3342,14 @@ document.addEventListener('DOMContentLoaded', () => {
         alert('เพิ่มรายการงบประมาณสำเร็จแล้ว');
       }
       elements.modalAddBudget.close();
-      loadBudgetTab(pid);
-      loadWorkspaceData(); // Refresh summary values
+      await refreshAllBudgetViews(pid);
     } catch (err) {
       alert(err.message);
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = origBtnHTML;
+      }
     }
   });
 
@@ -5061,24 +5184,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Bind project edits
       document.querySelectorAll('.edit-project-admin-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
-          const pid = btn.getAttribute('data-id');
-          try {
-            const p = await API.projects.get(pid);
-            document.getElementById('edit-project-id').value = p.id;
-            document.getElementById('proj-name-input').value = p.project_name;
-            document.getElementById('proj-desc-input').value = p.description || '';
-            document.getElementById('proj-objectives-input').value = p.objectives || '';
-            document.getElementById('proj-scope-input').value = p.scope || '';
-            document.getElementById('proj-targets-input').value = p.targets || '';
-            document.getElementById('proj-strategic-input').value = p.strategic_alignment || '';
-            document.getElementById('proj-values-input').value = p.values_alignment || '';
-            document.getElementById('proj-status-input').value = p.status;
-            document.getElementById('proj-group-input').value = p.project_group || 'โครงการ TOAT Sandbox';
-            document.getElementById('proj-logo-input').value = ''; // Reset file input
-            elements.modalCreateProject.showModal();
-          } catch (err) {
-            alert('ไม่สามารถโหลดข้อมูลโครงการได้: ' + err.message);
-          }
+          await openEditProjectModal(btn.getAttribute('data-id'));
         });
       });
 
